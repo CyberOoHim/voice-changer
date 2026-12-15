@@ -1,13 +1,27 @@
-/* VoxClip FX engine — buffer ops, phase-vocoder, harmonizer, vocoder, LUFS & mastering, WAV */
+/* VoxClip FX engine — buffer ops, phase-locked STFT pitch+formant vocoder, harmonizer, PolyBLEP vocoder, BS.1770-4 LUFS & true-peak limiter, dithered WAV */
 (function (root) {
   'use strict';
 
+  /* ---------------------------------------------------------------
+     Interpolation (4-point Catmull-Rom / Cubic Hermite)
+     --------------------------------------------------------------- */
   function interpSample(data, pos) {
+    const len = data.length;
+    if (len === 0) return 0;
     if (pos <= 0) return data[0] || 0;
-    if (pos >= data.length - 1) return data[data.length - 1] || 0;
+    if (pos >= len - 1) return data[len - 1] || 0;
     const i = Math.floor(pos);
-    const f = pos - i;
-    return data[i] * (1 - f) + data[i + 1] * f;
+    const t = pos - i;
+    if (t === 0) return data[i];
+    const y0 = data[i > 0 ? i - 1 : 0];
+    const y1 = data[i];
+    const y2 = data[i + 1];
+    const y3 = data[i + 2 < len ? i + 2 : len - 1];
+    const a0 = -0.5 * y0 + 1.5 * y1 - 1.5 * y2 + 0.5 * y3;
+    const a1 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+    const a2 = -0.5 * y0 + 0.5 * y2;
+    const a3 = y1;
+    return ((a0 * t + a1) * t + a2) * t + a3;
   }
 
   function dbToLin(db) {
@@ -22,6 +36,231 @@
     const n = Number(v);
     if (!isFinite(n)) return fallback;
     return Math.min(max, Math.max(min, n));
+  }
+
+  function softClipSample(s, threshold = 0.95) {
+    const a = Math.abs(s);
+    if (a <= threshold) return s;
+    const headroom = 1 - threshold;
+    if (headroom <= 1e-6) return s > 0 ? 1 : -1;
+    const excess = (a - threshold) / headroom;
+    const out = threshold + headroom * Math.tanh(excess);
+    return s >= 0 ? Math.min(1, out) : Math.max(-1, -out);
+  }
+
+  /* ---------------------------------------------------------------
+     Cached Radix-2 Cooley-Tukey FFT (in-place, power-of-2 sizes)
+     --------------------------------------------------------------- */
+  const _fftCache = Object.create(null);
+
+  function getFftTables(n) {
+    let tbl = _fftCache[n];
+    if (tbl) return tbl;
+    const bits = Math.round(Math.log2(n));
+    const rev = new Uint32Array(n);
+    for (let i = 0; i < n; i++) {
+      let x = i;
+      let r = 0;
+      for (let b = 0; b < bits; b++) {
+        r = (r << 1) | (x & 1);
+        x >>>= 1;
+      }
+      rev[i] = r;
+    }
+    const half = n >> 1;
+    const cos = new Float64Array(half);
+    const sin = new Float64Array(half);
+    for (let i = 0; i < half; i++) {
+      const ang = (-2 * Math.PI * i) / n;
+      cos[i] = Math.cos(ang);
+      sin[i] = Math.sin(ang);
+    }
+    tbl = { n, rev, cos, sin };
+    _fftCache[n] = tbl;
+    return tbl;
+  }
+
+  function fftRadix2(re, im, inverse) {
+    const n = re.length;
+    const { rev, cos, sin } = getFftTables(n);
+    for (let i = 0; i < n; i++) {
+      const j = rev[i];
+      if (j > i) {
+        const tr = re[i]; re[i] = re[j]; re[j] = tr;
+        const ti = im[i]; im[i] = im[j]; im[j] = ti;
+      }
+    }
+    const sign = inverse ? -1 : 1;
+    for (let size = 2; size <= n; size <<= 1) {
+      const half = size >> 1;
+      const step = n / size;
+      for (let i = 0; i < n; i += size) {
+        for (let k = 0; k < half; k++) {
+          const idx = k * step;
+          const wr = cos[idx];
+          const wi = sign * sin[idx];
+          const u = i + k;
+          const v = u + half;
+          const tr = wr * re[v] - wi * im[v];
+          const ti = wr * im[v] + wi * re[v];
+          re[v] = re[u] - tr;
+          im[v] = im[u] - ti;
+          re[u] += tr;
+          im[u] += ti;
+        }
+      }
+    }
+    if (inverse) {
+      const invN = 1 / n;
+      for (let i = 0; i < n; i++) {
+        re[i] *= invN;
+        im[i] *= invN;
+      }
+    }
+  }
+
+  function wrapPhase(p) {
+    const TWO_PI = 2 * Math.PI;
+    p = (p + Math.PI) % TWO_PI;
+    if (p < 0) p += TWO_PI;
+    return p - Math.PI;
+  }
+
+  /* ---------------------------------------------------------------
+     4x Oversampled Polyphase Sinc FIR for ITU-R BS.1770-4 True Peak
+     --------------------------------------------------------------- */
+  const _tpPhases = (function buildTruePeakKernels() {
+    const taps = 12;
+    const half = taps / 2;
+    const kernels = [];
+    for (let p = 1; p <= 3; p++) {
+      const frac = p * 0.25;
+      const k = new Float64Array(taps);
+      let sum = 0;
+      for (let i = 0; i < taps; i++) {
+        const x = (i - half + 1) - frac;
+        const sinc = Math.abs(x) < 1e-12 ? 1 : Math.sin(Math.PI * x) / (Math.PI * x);
+        const win = 0.5 * (1 - Math.cos((2 * Math.PI * (i + 0.5)) / taps));
+        k[i] = sinc * win;
+        sum += k[i];
+      }
+      for (let i = 0; i < taps; i++) k[i] /= sum;
+      kernels.push(k);
+    }
+    return kernels;
+  })();
+
+  function computeTruePeakOfChannel(data) {
+    const n = data.length;
+    if (n === 0) return { samplePeak: 0, truePeak: 0 };
+    let samplePeak = 0;
+    let truePeak = 0;
+    const k1 = _tpPhases[0];
+    const k2 = _tpPhases[1];
+    const k3 = _tpPhases[2];
+    const taps = 12;
+    const offset = 5;
+
+    for (let i = 0; i < n; i++) {
+      const a = Math.abs(data[i]);
+      if (a > samplePeak) samplePeak = a;
+      if (a > truePeak) truePeak = a;
+
+      if (a > truePeak * 0.55 && i >= offset && i + taps - offset <= n) {
+        let s1 = 0, s2 = 0, s3 = 0;
+        const base = i - offset;
+        for (let t = 0; t < taps; t++) {
+          const v = data[base + t];
+          s1 += v * k1[t];
+          s2 += v * k2[t];
+          s3 += v * k3[t];
+        }
+        const m1 = Math.abs(s1);
+        const m2 = Math.abs(s2);
+        const m3 = Math.abs(s3);
+        if (m1 > truePeak) truePeak = m1;
+        if (m2 > truePeak) truePeak = m2;
+        if (m3 > truePeak) truePeak = m3;
+      }
+    }
+    return { samplePeak, truePeak };
+  }
+
+  /* ---------------------------------------------------------------
+     PolyBLEP helper for alias-free vocoder oscillators
+     --------------------------------------------------------------- */
+  function polyBlep(t, dt) {
+    if (t < dt) {
+      const x = t / dt;
+      return x + x - x * x - 1;
+    } else if (t > 1 - dt) {
+      const x = (t - 1) / dt;
+      return x * x + x + x + 1;
+    }
+    return 0;
+  }
+
+  /* ---------------------------------------------------------------
+     Forward 2-pole Butterworth Low-pass (Anti-aliasing)
+     --------------------------------------------------------------- */
+  function applyLowpassArray(input, sr, cutoffHz) {
+    const fc = Math.max(100, Math.min(sr * 0.46, cutoffHz));
+    const w0 = (2 * Math.PI * fc) / sr;
+    const cosW = Math.cos(w0);
+    const alpha = Math.sin(w0) / Math.SQRT2;
+    const b0 = (1 - cosW) * 0.5;
+    const b1 = 1 - cosW;
+    const b2 = b0;
+    const a0 = 1 + alpha;
+    const a1 = -2 * cosW;
+    const a2 = 1 - alpha;
+    const nb0 = b0 / a0, nb1 = b1 / a0, nb2 = b2 / a0;
+    const na1 = a1 / a0, na2 = a2 / a0;
+
+    const n = input.length;
+    const out = new Float32Array(n);
+    let x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+    for (let i = 0; i < n; i++) {
+      const x0 = input[i];
+      const y0 = nb0 * x0 + nb1 * x1 + nb2 * x2 - na1 * y1 - na2 * y2;
+      x2 = x1; x1 = x0;
+      y2 = y1; y1 = y0;
+      out[i] = y0;
+    }
+    return out;
+  }
+
+  /* ---------------------------------------------------------------
+     Exact ITU-R BS.1770-4 K-Weighting Biquad Coefficients for any SR
+     --------------------------------------------------------------- */
+  function getBs1770KWeightCoeffs(sr) {
+    const db = 3.999843853973347;
+    const f0 = 1681.974450955533;
+    const Q = 0.7071752369554196;
+    const K = Math.tan((Math.PI * f0) / sr);
+    const Vh = Math.pow(10, db / 20);
+    const Vb = Math.pow(Vh, 0.4996667741545416);
+    const a0s = 1 + K / Q + K * K;
+    const stage1 = {
+      b0: (Vh + (Vb * K) / Q + K * K) / a0s,
+      b1: (2 * (K * K - Vh)) / a0s,
+      b2: (Vh - (Vb * K) / Q + K * K) / a0s,
+      a1: (2 * (K * K - 1)) / a0s,
+      a2: (1 - K / Q + K * K) / a0s
+    };
+
+    const f0h = 38.13547087602444;
+    const Qh = 0.5003270373238773;
+    const Kh = Math.tan((Math.PI * f0h) / sr);
+    const a0h = 1 + Kh / Qh + Kh * Kh;
+    const stage2 = {
+      b0: 1 / a0h,
+      b1: -2 / a0h,
+      b2: 1 / a0h,
+      a1: (2 * (Kh * Kh - 1)) / a0h,
+      a2: (1 - Kh / Qh + Kh * Kh) / a0h
+    };
+    return { stage1, stage2 };
   }
 
   function createFxEngine(deps) {
@@ -41,6 +280,29 @@
       return out;
     }
 
+    function removeDcOffset(buf, cutoffHz = 15) {
+      if (!buf || !buf.length) return buf;
+      const ctx = ensureAudioCtx();
+      const sr = buf.sampleRate;
+      const numCh = buf.numberOfChannels;
+      const R = Math.exp((-2 * Math.PI * cutoffHz) / sr);
+      const out = ctx.createBuffer(numCh, buf.length, sr);
+      for (let c = 0; c < numCh; c++) {
+        const src = buf.getChannelData(c);
+        const dest = out.getChannelData(c);
+        let x1 = 0;
+        let y1 = 0;
+        for (let i = 0; i < src.length; i++) {
+          const x0 = src[i];
+          const y0 = x0 - x1 + R * y1;
+          x1 = x0;
+          y1 = y0;
+          dest[i] = y0;
+        }
+      }
+      return out;
+    }
+
     function concatBuffersWithCrossfade(bufA, bufB, crossfadeSec = 0.04) {
       if (!bufA || !bufA.length) return bufB ? cloneBuffer(bufB) : null;
       if (!bufB || !bufB.length) return bufA ? cloneBuffer(bufA) : null;
@@ -55,11 +317,9 @@
       const dataA = bufA.getChannelData(0);
       const dataB = bufB.getChannelData(0);
 
-      // Part 1: bufA before crossfade region
       const aHeadLen = bufA.length - fadeFrames;
       outData.set(dataA.subarray(0, aHeadLen), 0);
 
-      // Part 2: Crossfade overlap with equal-power curve
       for (let i = 0; i < fadeFrames; i++) {
         const t = i / fadeFrames;
         const gainA = Math.cos(t * 0.5 * Math.PI);
@@ -67,9 +327,7 @@
         outData[aHeadLen + i] = dataA[aHeadLen + i] * gainA + dataB[i] * gainB;
       }
 
-      // Part 3: bufB after crossfade region
       outData.set(dataB.subarray(fadeFrames), aHeadLen + fadeFrames);
-
       return out;
     }
 
@@ -96,15 +354,14 @@
     function applyBufferGain(buf, gain) {
       if (!buf || !isFinite(gain) || Math.abs(gain - 1) < 1e-6) return buf;
       const ctx = ensureAudioCtx();
-      const out = ctx.createBuffer(1, buf.length, buf.sampleRate);
-      const src = buf.getChannelData(0);
-      const dest = out.getChannelData(0);
-      for (let i = 0; i < src.length; i++) {
-        let s = src[i] * gain;
-        if (s > 0.95 || s < -0.95) s = Math.tanh(s);
-        if (s > 1) s = 1;
-        else if (s < -1) s = -1;
-        dest[i] = s;
+      const numCh = buf.numberOfChannels;
+      const out = ctx.createBuffer(numCh, buf.length, buf.sampleRate);
+      for (let c = 0; c < numCh; c++) {
+        const src = buf.getChannelData(c);
+        const dest = out.getChannelData(c);
+        for (let i = 0; i < src.length; i++) {
+          dest[i] = softClipSample(src[i] * gain, 0.95);
+        }
       }
       return out;
     }
@@ -132,34 +389,124 @@
     }
 
     function peakOf(buf) {
-      const d = buf.getChannelData(0);
       let p = 0;
-      for (let i = 0; i < d.length; i++) {
-        const a = Math.abs(d[i]);
-        if (a > p) p = a;
+      for (let c = 0; c < buf.numberOfChannels; c++) {
+        const d = buf.getChannelData(c);
+        for (let i = 0; i < d.length; i++) {
+          const a = Math.abs(d[i]);
+          if (a > p) p = a;
+        }
       }
       return p;
     }
 
+    /* -------------------------------------------------------------
+       Lookahead True-Peak Brickwall Limiter (5 ms lookahead)
+       ------------------------------------------------------------- */
+    function applyLookaheadLimiter(buf, ceilingLin, opts) {
+      if (!buf || !buf.length) return buf;
+      opts = opts || {};
+      const ceiling = ceilingLin != null ? ceilingLin : (LIMITER_PEAK || 0.891);
+      const sr = buf.sampleRate;
+      const numCh = buf.numberOfChannels;
+      const n = buf.length;
+
+      let maxTp = 0;
+      for (let c = 0; c < numCh; c++) {
+        const tp = computeTruePeakOfChannel(buf.getChannelData(c)).truePeak;
+        if (tp > maxTp) maxTp = tp;
+      }
+      if (maxTp <= ceiling || maxTp < 1e-8) return buf;
+
+      const lookahead = Math.max(1, Math.min(n - 1, Math.floor((opts.lookaheadSec || 0.005) * sr)));
+      const releaseCoeff = Math.exp(-1 / ((opts.releaseSec || 0.06) * sr));
+      const attackCoeff = Math.exp(-1 / ((opts.attackSec || 0.0015) * sr));
+
+      const env = new Float32Array(n);
+      const k1 = _tpPhases[0], k2 = _tpPhases[1], k3 = _tpPhases[2];
+      const chans = [];
+      for (let c = 0; c < numCh; c++) chans.push(buf.getChannelData(c));
+
+      for (let i = 0; i < n; i++) {
+        let p = 0;
+        for (let c = 0; c < numCh; c++) {
+          const ch = chans[c];
+          const a = Math.abs(ch[i]);
+          if (a > p) p = a;
+          if (a > ceiling * 0.7 && i >= 5 && i + 7 <= n) {
+            const base = i - 5;
+            let s1 = 0, s2 = 0, s3 = 0;
+            for (let t = 0; t < 12; t++) {
+              const v = ch[base + t];
+              s1 += v * k1[t];
+              s2 += v * k2[t];
+              s3 += v * k3[t];
+            }
+            const m = Math.max(Math.abs(s1), Math.abs(s2), Math.abs(s3));
+            if (m > p) p = m;
+          }
+        }
+        env[i] = p;
+      }
+
+      const winMax = new Float32Array(n);
+      const dq = new Int32Array(n);
+      let head = 0, tail = 0;
+      for (let i = 0; i < n + lookahead; i++) {
+        if (i < n) {
+          const v = env[i];
+          while (tail > head && env[dq[tail - 1]] <= v) tail--;
+          dq[tail++] = i;
+        }
+        const outIdx = i - lookahead;
+        if (outIdx >= 0) {
+          while (head < tail && dq[head] < outIdx) head++;
+          winMax[outIdx] = head < tail ? env[dq[head]] : 0;
+        }
+      }
+
+      const gainCurve = new Float32Array(n);
+      let g = 1.0;
+      for (let i = 0; i < n; i++) {
+        const targetG = winMax[i] > ceiling ? (ceiling / winMax[i]) : 1.0;
+        if (targetG < g) {
+          g = attackCoeff * g + (1 - attackCoeff) * targetG;
+          if (targetG < g && env[i] * g > ceiling) g = targetG;
+        } else {
+          g = releaseCoeff * g + (1 - releaseCoeff) * targetG;
+        }
+        gainCurve[i] = g;
+      }
+
+      const ctx = ensureAudioCtx();
+      const out = ctx.createBuffer(numCh, n, sr);
+      for (let c = 0; c < numCh; c++) {
+        const src = chans[c];
+        const dest = out.getChannelData(c);
+        for (let i = 0; i < n; i++) {
+          let v = src[i] * gainCurve[i];
+          if (v > ceiling) v = ceiling;
+          else if (v < -ceiling) v = -ceiling;
+          dest[i] = v;
+        }
+      }
+      return out;
+    }
+
     function applyPeakLimiter(buf, target) {
       if (target == null) target = LIMITER_PEAK;
-      const peak = peakOf(buf);
-      if (peak <= target || peak < 1e-8) return buf;
-      const g = target / peak;
-      const ctx = ensureAudioCtx();
-      const out = ctx.createBuffer(1, buf.length, buf.sampleRate);
-      const src = buf.getChannelData(0);
-      const dest = out.getChannelData(0);
-      for (let i = 0; i < src.length; i++) dest[i] = src[i] * g;
-      return out;
+      return applyLookaheadLimiter(buf, target);
     }
 
     function reverseBuffer(buf) {
       const ctx = ensureAudioCtx();
-      const out = ctx.createBuffer(1, buf.length, buf.sampleRate);
-      const s = buf.getChannelData(0);
-      const d = out.getChannelData(0);
-      for (let i = 0; i < s.length; i++) d[i] = s[s.length - 1 - i];
+      const numCh = buf.numberOfChannels;
+      const out = ctx.createBuffer(numCh, buf.length, buf.sampleRate);
+      for (let c = 0; c < numCh; c++) {
+        const s = buf.getChannelData(c);
+        const d = out.getChannelData(c);
+        for (let i = 0; i < s.length; i++) d[i] = s[s.length - 1 - i];
+      }
       return out;
     }
 
@@ -177,12 +524,10 @@
       const start = Math.max(0, clampedTarget - maxSearchFrames);
       const end = Math.min(n - 1, clampedTarget + maxSearchFrames);
 
-      // Search for sign change (true zero crossing)
       for (let i = start; i < end; i++) {
         const s1 = channelData[i];
         const s2 = channelData[i + 1];
         if ((s1 <= 0 && s2 >= 0) || (s1 >= 0 && s2 <= 0)) {
-          // Found zero crossing; pick whichever sample is closest to zero
           return Math.abs(s1) <= Math.abs(s2) ? i : (i + 1);
         }
         const a = Math.abs(s1);
@@ -204,7 +549,7 @@
       if (outSec - inSec <= 0.001) return buf;
 
       const ch0 = buf.getChannelData(0);
-      const searchRadius = Math.max(1, Math.floor(0.002 * sr)); // 2ms search window
+      const searchRadius = Math.max(1, Math.floor(0.002 * sr));
       const inFrame = findZeroCrossing(ch0, Math.floor(inSec * sr), searchRadius);
       const outFrame = findZeroCrossing(ch0, Math.ceil(outSec * sr), searchRadius);
       const cropLen = Math.max(1, outFrame - inFrame);
@@ -218,17 +563,13 @@
         const destData = out.getChannelData(c);
         destData.set(srcData.subarray(inFrame, inFrame + cropLen));
 
-        // 5ms micro fade-in at head to guarantee zero click
         for (let i = 0; i < fadeFrames; i++) {
           const t = i / fadeFrames;
-          const g = Math.sin(t * 0.5 * Math.PI);
-          destData[i] *= g;
+          destData[i] *= Math.sin(t * 0.5 * Math.PI);
         }
-        // 5ms micro fade-out at tail to guarantee zero click
         for (let i = 0; i < fadeFrames; i++) {
           const t = i / fadeFrames;
-          const g = Math.cos(t * 0.5 * Math.PI);
-          destData[cropLen - 1 - i] *= g;
+          destData[cropLen - 1 - i] *= Math.cos(t * 0.5 * Math.PI);
         }
       }
       return out;
@@ -256,7 +597,6 @@
         Math.max(1, Math.floor((opts.crossfadeSec || 0.005) * sr))
       );
 
-      // Equal-power micro-crossfade between head and tail
       const totalFrames = Math.max(1, headLen + tailLen - fadeFrames);
       const ctx = ensureAudioCtx();
       const out = ctx.createBuffer(numCh, totalFrames, sr);
@@ -269,7 +609,6 @@
           destData.set(srcData.subarray(0, headLen - fadeFrames), 0);
         }
 
-        // Crossfade junction
         const junctionStart = Math.max(0, headLen - fadeFrames);
         for (let i = 0; i < fadeFrames; i++) {
           const t = i / fadeFrames;
@@ -280,7 +619,6 @@
           destData[junctionStart + i] = hSample * gainHead + tSample * gainTail;
         }
 
-        // Tail after crossfade
         if (tailLen > fadeFrames) {
           destData.set(srcData.subarray(outFrame + fadeFrames), headLen);
         }
@@ -292,19 +630,17 @@
       if (!buf || !buf.length) return { buffer: buf, trimmedStartSec: 0, trimmedEndSec: 0 };
       const threshDb = opts.thresholdDb != null ? opts.thresholdDb : -45;
       const threshLin = dbToLin(threshDb);
-      const padSec = opts.padSec != null ? opts.padSec : 0.02; // 20ms breathing pad
+      const padSec = opts.padSec != null ? opts.padSec : 0.02;
       const sr = buf.sampleRate;
       const padFrames = Math.floor(padSec * sr);
       const numCh = buf.numberOfChannels;
       const n = buf.length;
       const ch0 = buf.getChannelData(0);
 
-      // Windowed energy detection (10ms window)
       const winSize = Math.max(1, Math.floor(0.01 * sr));
       let startFrame = 0;
       let endFrame = n - 1;
 
-      // Find start of sound
       for (let i = 0; i < n - winSize; i += Math.floor(winSize / 2)) {
         let maxVal = 0;
         for (let j = 0; j < winSize; j++) {
@@ -317,7 +653,6 @@
         }
       }
 
-      // Find end of sound
       for (let i = n - 1; i >= winSize; i -= Math.floor(winSize / 2)) {
         let maxVal = 0;
         for (let j = 0; j < winSize; j++) {
@@ -331,11 +666,9 @@
       }
 
       if (startFrame >= endFrame || (endFrame - startFrame) < sr * 0.05) {
-        // Entire buffer is silent or too short, return clone
         return { buffer: cloneBuffer(buf), trimmedStartSec: 0, trimmedEndSec: 0 };
       }
 
-      // Snap to zero crossing
       const searchRadius = Math.max(1, Math.floor(0.002 * sr));
       startFrame = findZeroCrossing(ch0, startFrame, searchRadius);
       endFrame = findZeroCrossing(ch0, endFrame, searchRadius);
@@ -350,7 +683,6 @@
         const dest = out.getChannelData(c);
         dest.set(src.subarray(startFrame, endFrame + 1));
 
-        // Smooth 8ms micro fades at boundaries
         for (let i = 0; i < fadeFrames; i++) {
           const t = i / fadeFrames;
           dest[i] *= Math.sin(t * 0.5 * Math.PI);
@@ -364,39 +696,73 @@
     }
 
     /* -------------------------------------------------------------
-       Vocal Cleanup: Noise Gate, Hum Notch, De-Esser
+       Vocal Cleanup: Hysteresis/Lookahead Noise Gate, Hum Notch,
+       Split-Band Dynamic De-Esser
        ------------------------------------------------------------- */
     function applyNoiseGate(buf, opts) {
       opts = opts || {};
       const thresholdDb = opts.thresholdDb != null ? opts.thresholdDb : -100;
-      if (thresholdDb <= -90) return buf; // Gate is effectively off
-      const releaseSec = opts.releaseSec || 0.05;
+      if (thresholdDb <= -90) return buf;
+      const releaseSec = Math.max(0.01, opts.releaseSec || 0.05);
+      const holdSec = opts.holdSec != null ? opts.holdSec : 0.04;
+      const lookaheadSec = opts.lookaheadSec != null ? opts.lookaheadSec : 0.003;
+      const hysteresisDb = opts.hysteresisDb != null ? opts.hysteresisDb : 6;
+
       const ctx = ensureAudioCtx();
       const sr = buf.sampleRate;
       const src = buf.getChannelData(0);
-      const out = ctx.createBuffer(1, buf.length, sr);
+      const n = src.length;
+      const out = ctx.createBuffer(1, n, sr);
       const dest = out.getChannelData(0);
 
-      const thresholdLin = dbToLin(thresholdDb);
-      const attackCoeff = Math.exp(-1 / (0.003 * sr));
-      const releaseCoeff = Math.exp(-1 / (releaseSec * sr));
+      const openThresh = dbToLin(thresholdDb);
+      const closeThresh = dbToLin(thresholdDb - hysteresisDb);
+      const lookaheadFrames = Math.min(n - 1, Math.max(0, Math.floor(lookaheadSec * sr)));
+      const holdFrames = Math.max(0, Math.floor(holdSec * sr));
+
+      const envAttack = Math.exp(-1 / (0.002 * sr));
+      const envRelease = Math.exp(-1 / (0.015 * sr));
+      const gainAttack = Math.exp(-1 / (0.002 * sr));
+      const gainRelease = Math.exp(-1 / (releaseSec * sr));
+
+      const envArr = new Float32Array(n);
       let env = 0;
+      for (let i = 0; i < n; i++) {
+        const a = Math.abs(src[i]);
+        env = a > env ? (envAttack * env + (1 - envAttack) * a) : (envRelease * env + (1 - envRelease) * a);
+        envArr[i] = env;
+      }
 
-      for (let i = 0; i < src.length; i++) {
-        const sample = src[i];
-        const absVal = Math.abs(sample);
-        if (absVal > env) {
-          env = attackCoeff * env + (1 - attackCoeff) * absVal;
-        } else {
-          env = releaseCoeff * env + (1 - releaseCoeff) * absVal;
+      let gateOpen = false;
+      let holdCounter = 0;
+      let gain = 0;
+
+      for (let i = 0; i < n; i++) {
+        const probe = envArr[Math.min(n - 1, i + lookaheadFrames)];
+        if (gateOpen) {
+          if (probe >= closeThresh) {
+            holdCounter = holdFrames;
+          } else if (holdCounter > 0) {
+            holdCounter--;
+          } else {
+            gateOpen = false;
+          }
+        } else if (probe >= openThresh) {
+          gateOpen = true;
+          holdCounter = holdFrames;
         }
 
-        let gain = 1;
-        if (env < thresholdLin) {
-          const ratio = env / (thresholdLin + 1e-9);
-          gain = Math.max(0, ratio * ratio); // smooth expansion curve
+        let targetGain = 1;
+        if (!gateOpen) {
+          const ratio = probe / (openThresh + 1e-9);
+          targetGain = Math.max(0, Math.min(1, ratio * ratio * ratio));
         }
-        dest[i] = sample * gain;
+
+        gain = targetGain > gain
+          ? (gainAttack * gain + (1 - gainAttack) * targetGain)
+          : (gainRelease * gain + (1 - gainRelease) * targetGain);
+
+        dest[i] = src[i] * gain;
       }
       return out;
     }
@@ -410,9 +776,8 @@
       const out = ctx.createBuffer(1, buf.length, sr);
       const dest = out.getChannelData(0);
 
-      // Digital biquad notch filter implementation for fundamental and 2nd harmonic
       function runNotch(input, notchFreq, q = 12) {
-        const w0 = 2 * Math.PI * notchFreq / sr;
+        const w0 = (2 * Math.PI * notchFreq) / sr;
         const alpha = Math.sin(w0) / (2 * q);
         const b0 = 1;
         const b1 = -2 * Math.cos(w0);
@@ -433,10 +798,10 @@
         return output;
       }
 
-      // Filter fundamental (50/60Hz) and harmonic (100/120Hz)
       const pass1 = runNotch(src, f0, 6);
       const pass2 = runNotch(pass1, f0 * 2, 5);
-      dest.set(pass2);
+      const pass3 = runNotch(pass2, f0 * 3, 8);
+      dest.set(pass3);
       return out;
     }
 
@@ -444,33 +809,36 @@
       opts = opts || {};
       const amount = opts.amount != null ? opts.amount : 0;
       if (amount <= 0.01) return buf;
-      const deEssFreq = opts.freq || 6500;
       const ctx = ensureAudioCtx();
       const sr = buf.sampleRate;
+      const deEssFreq = Math.max(2000, Math.min(sr * 0.44, opts.freq || 6500));
       const src = buf.getChannelData(0);
-      const out = ctx.createBuffer(1, buf.length, sr);
+      const n = src.length;
+      const out = ctx.createBuffer(1, n, sr);
       const dest = out.getChannelData(0);
 
-      // Sibilance bandpass filter to detect harsh consonants
-      const w0 = 2 * Math.PI * deEssFreq / sr;
-      const bw = 1.8;
-      const alpha = Math.sin(w0) * Math.sinh(Math.log(2) / 2 * bw * w0 / Math.sin(w0));
+      const w0 = (2 * Math.PI * deEssFreq) / sr;
+      const q = 1.6;
+      const alpha = Math.sin(w0) / (2 * q);
       const b0 = alpha;
       const b1 = 0;
       const b2 = -alpha;
       const a0 = 1 + alpha;
       const a1 = -2 * Math.cos(w0);
       const a2 = 1 - alpha;
+      const nb0 = b0 / a0, nb1 = b1 / a0, nb2 = b2 / a0;
+      const na1 = a1 / a0, na2 = a2 / a0;
 
       let x1 = 0, x2 = 0, y1 = 0, y2 = 0;
       let sibilanceEnv = 0;
-      const attackCoeff = Math.exp(-1 / (0.002 * sr));
+      const attackCoeff = Math.exp(-1 / (0.0015 * sr));
       const releaseCoeff = Math.exp(-1 / (0.03 * sr));
-      const thresh = 0.08 * (1.1 - amount * 0.8);
+      const thresh = 0.06 * (1.15 - amount * 0.85);
+      const maxAtten = Math.min(0.88, amount * 0.95);
 
-      for (let i = 0; i < src.length; i++) {
+      for (let i = 0; i < n; i++) {
         const x0 = src[i];
-        const bandSample = (b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2) / a0;
+        const bandSample = nb0 * x0 + nb1 * x1 + nb2 * x2 - na1 * y1 - na2 * y2;
         x2 = x1; x1 = x0;
         y2 = y1; y1 = bandSample;
 
@@ -481,87 +849,306 @@
           sibilanceEnv = releaseCoeff * sibilanceEnv + (1 - releaseCoeff) * bandAbs;
         }
 
-        let gainReduction = 1;
+        let bandGain = 1;
         if (sibilanceEnv > thresh) {
-          const excess = sibilanceEnv - thresh;
-          gainReduction = Math.max(0.2, 1 - excess * amount * 3.5);
+          const excess = (sibilanceEnv - thresh) / (thresh + 1e-6);
+          const reduction = Math.min(maxAtten, (excess / (1 + excess)) * amount * 1.15);
+          bandGain = 1 - reduction;
         }
-        dest[i] = x0 * gainReduction;
+        dest[i] = x0 - bandSample * (1 - bandGain);
       }
       return out;
     }
 
-    function applyFadesAndCrush(buf, fx) {
+    function applyFades(buf, fadeInSec, fadeOutSec) {
+      if (!buf || !buf.length) return buf;
+      const fIn = Number(fadeInSec) || 0;
+      const fOut = Number(fadeOutSec) || 0;
+      if (fIn <= 0.001 && fOut <= 0.001) return buf;
       const ctx = ensureAudioCtx();
-      const out = ctx.createBuffer(1, buf.length, buf.sampleRate);
-      const s = buf.getChannelData(0);
-      const d = out.getChannelData(0);
       const sr = buf.sampleRate;
-      const fadeInN = Math.min(buf.length, Math.floor((fx.fadeIn || 0) * sr));
-      const fadeOutN = Math.min(buf.length, Math.floor((fx.fadeOut || 0) * sr));
+      const numCh = buf.numberOfChannels;
+      const n = buf.length;
+      const out = ctx.createBuffer(numCh, n, sr);
+      const fadeInN = Math.min(n, Math.floor(fIn * sr));
+      const fadeOutN = Math.min(n, Math.floor(fOut * sr));
+      for (let c = 0; c < numCh; c++) {
+        const s = buf.getChannelData(c);
+        const d = out.getChannelData(c);
+        d.set(s);
+        for (let i = 0; i < fadeInN; i++) {
+          const t = i / fadeInN;
+          d[i] *= 0.5 * (1 - Math.cos(Math.PI * t));
+        }
+        for (let i = 0; i < fadeOutN; i++) {
+          const t = i / fadeOutN;
+          d[n - 1 - i] *= 0.5 * (1 - Math.cos(Math.PI * t));
+        }
+      }
+      return out;
+    }
+
+    function applyFadesAndCrush(buf, fx, opts) {
+      opts = opts || {};
+      const ctx = ensureAudioCtx();
+      const numCh = buf.numberOfChannels;
+      const out = ctx.createBuffer(numCh, buf.length, buf.sampleRate);
+      const sr = buf.sampleRate;
+      const skipFades = !!opts.skipFades;
+      const fadeInN = skipFades ? 0 : Math.min(buf.length, Math.floor((fx.fadeIn || 0) * sr));
+      const fadeOutN = skipFades ? 0 : Math.min(buf.length, Math.floor((fx.fadeOut || 0) * sr));
       const bit = fx.bitcrush || 0;
       const levels = bit > 0 ? Math.max(2, Math.round(Math.pow(2, 16 - bit * 14))) : 0;
       const crush = fx.sampleRateCrush || 0;
       const holdEvery = crush > 0 ? Math.max(1, Math.round(1 + crush * 24)) : 1;
-      let holdVal = 0;
-      for (let i = 0; i < s.length; i++) {
-        let v = s[i];
-        if (holdEvery > 1) {
-          if (i % holdEvery === 0) holdVal = v;
-          v = holdVal;
+
+      for (let c = 0; c < numCh; c++) {
+        const s = buf.getChannelData(c);
+        const d = out.getChannelData(c);
+        let holdVal = 0;
+        for (let i = 0; i < s.length; i++) {
+          let v = s[i];
+          if (holdEvery > 1) {
+            if (i % holdEvery === 0) holdVal = v;
+            v = holdVal;
+          }
+          if (levels > 0) v = Math.round(v * levels) / levels;
+          if (fadeInN > 0 && i < fadeInN) {
+            v *= 0.5 * (1 - Math.cos((Math.PI * i) / fadeInN));
+          }
+          if (fadeOutN > 0 && i >= s.length - fadeOutN) {
+            v *= 0.5 * (1 - Math.cos((Math.PI * (s.length - 1 - i)) / fadeOutN));
+          }
+          d[i] = v;
         }
-        if (levels > 0) v = Math.round(v * levels) / levels;
-        if (fadeInN > 0 && i < fadeInN) v *= i / fadeInN;
-        if (fadeOutN > 0 && i >= s.length - fadeOutN) v *= (s.length - 1 - i) / fadeOutN;
-        d[i] = v;
       }
       return out;
     }
 
     /* -------------------------------------------------------------
-       Phase-Vocoder HQ Pitch Shifting (with fine cents tuning)
+       Phase-Locked STFT Phase Vocoder + Cepstral Formant Shifting
        ------------------------------------------------------------- */
-    function pitchShiftPhaseVocoder(buf, semitones, cents = 0) {
+    function pitchShiftPhaseVocoder(buf, semitones, cents = 0, opts = {}) {
       const totalSemitones = (Number(semitones) || 0) + (Number(cents) || 0) / 100;
-      if (Math.abs(totalSemitones) < 1e-4) return buf;
-      const ratio = Math.pow(2, totalSemitones / 12);
+      const formantSemi = opts && opts.formantSemi != null ? Number(opts.formantSemi) : (opts && opts.formant != null ? Number(opts.formant) : 0);
+      const preserveFormants = opts && opts.preserveFormants != null ? !!opts.preserveFormants : true;
+
+      if (Math.abs(totalSemitones) < 1e-4 && Math.abs(formantSemi) < 1e-4) return buf;
+
+      const pitchRatio = Math.pow(2, totalSemitones / 12);
+      const formantRatio = Math.pow(2, formantSemi / 12);
+      const envWarp = preserveFormants ? (formantRatio / pitchRatio) : formantRatio;
+      const doFormantWarp = Math.abs(envWarp - 1) > 0.005;
+
       const src = buf.getChannelData(0);
       const n = src.length;
       const sr = buf.sampleRate;
       const ctx = ensureAudioCtx();
-      const out = ctx.createBuffer(1, n, sr);
-      const dest = out.getChannelData(0);
 
-      // Phase-Vocoder Multi-Hop Hann Overlap-Add with Formant Preservation
-      const grain = Math.max(128, Math.floor(sr * 0.05)); // 50ms grain
-      const hop = Math.max(32, Math.floor(grain / 4));    // 75% overlap
-      const win = new Float32Array(grain);
-      for (let i = 0; i < grain; i++) {
-        win[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / (grain - 1)));
+      let N = (opts && opts.fftSize) ? Number(opts.fftSize) : (opts && opts.eco ? 1024 : 2048);
+      if (N > 4096) N = 4096;
+      if (N < 512) N = 512;
+      while (N > 512 && N > n) N >>= 1;
+
+      const halfN = N >> 1;
+      const Hs = N >> 2;
+      const HaExact = Hs / pitchRatio;
+
+      const win = new Float64Array(N);
+      for (let i = 0; i < N; i++) {
+        win[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / N));
       }
 
-      // Normalization overlap-add weight accumulator
-      const weights = new Float32Array(n);
+      const stretchedLen = Math.max(N, Math.ceil(n * pitchRatio) + N);
+      const stretched = new Float64Array(stretchedLen);
+      const normW = new Float64Array(stretchedLen);
 
-      for (let t = 0; t < n; t += hop) {
-        for (let i = 0; i < grain; i++) {
-          const outIdx = t + i;
-          if (outIdx >= n) break;
-          // Interpolate source based on pitch ratio centered on current analysis frame
-          const srcIdx = t + (i - grain / 2) * ratio + grain / 2;
-          if (srcIdx >= 0 && srcIdx < n) {
-            const sample = interpSample(src, srcIdx);
-            const w = win[i];
-            dest[outIdx] += sample * w;
-            weights[outIdx] += w;
+      const re = new Float64Array(N);
+      const im = new Float64Array(N);
+      const mag = new Float64Array(halfN + 1);
+      const phase = new Float64Array(halfN + 1);
+      const prevPhase = new Float64Array(halfN + 1);
+      const synthPhase = new Float64Array(halfN + 1);
+      const prevMag = new Float64Array(halfN + 1);
+
+      const cepRe = doFormantWarp ? new Float64Array(N) : null;
+      const cepIm = doFormantWarp ? new Float64Array(N) : null;
+      const envLog = doFormantWarp ? new Float64Array(halfN + 1) : null;
+      const cepCutoff = Math.max(12, Math.min(Math.floor(halfN * 0.25), Math.round(sr / 220)));
+
+      const peaks = new Int32Array(halfN + 1);
+      const omegaBin = new Float64Array(halfN + 1);
+      for (let k = 0; k <= halfN; k++) omegaBin[k] = (2 * Math.PI * k) / N;
+
+      const pad = N >> 1;
+      const numFrames = Math.ceil((n + pad) / Math.max(1, HaExact)) + 1;
+      let prevAnaPos = 0;
+
+      for (let f = 0; f < numFrames; f++) {
+        const anaPos = Math.round(f * HaExact);
+        const synPos = f * Hs;
+        if (synPos + N > stretchedLen) break;
+
+        const startIdx = anaPos - pad;
+        for (let i = 0; i < N; i++) {
+          const idx = startIdx + i;
+          re[i] = (idx >= 0 && idx < n) ? src[idx] * win[i] : 0;
+          im[i] = 0;
+        }
+
+        fftRadix2(re, im, false);
+
+        let flux = 0;
+        let totalEnergy = 0;
+        for (let k = 0; k <= halfN; k++) {
+          const m = Math.hypot(re[k], im[k]);
+          mag[k] = m;
+          phase[k] = Math.atan2(im[k], re[k]);
+          totalEnergy += m;
+          if (k > 8 && m > prevMag[k]) flux += (m - prevMag[k]);
+        }
+
+        const isTransient = (f === 0) || (totalEnergy > 1e-4 && flux / (totalEnergy + 1e-9) > 0.52);
+        const dHa = f === 0 ? HaExact : Math.max(1, anaPos - prevAnaPos);
+        prevAnaPos = anaPos;
+
+        if (isTransient || Math.abs(pitchRatio - 1) < 1e-5) {
+          for (let k = 0; k <= halfN; k++) synthPhase[k] = phase[k];
+        } else {
+          let peakCount = 0;
+          for (let k = 2; k < halfN - 1; k++) {
+            const m = mag[k];
+            if (m >= mag[k - 1] && m >= mag[k + 1] && m >= mag[k - 2] && m >= mag[k + 2] && m > 1e-7) {
+              peaks[peakCount++] = k;
+            }
           }
+
+          if (peakCount === 0) {
+            for (let k = 0; k <= halfN; k++) {
+              const dp = phase[k] - prevPhase[k] - omegaBin[k] * dHa;
+              const trueFreq = omegaBin[k] + wrapPhase(dp) / dHa;
+              synthPhase[k] = synthPhase[k] + trueFreq * Hs;
+            }
+          } else {
+            for (let pIdx = 0; pIdx < peakCount; pIdx++) {
+              const p = peaks[pIdx];
+              const dp = phase[p] - prevPhase[p] - omegaBin[p] * dHa;
+              const trueFreq = omegaBin[p] + wrapPhase(dp) / dHa;
+              const newPeakPhase = synthPhase[p] + trueFreq * Hs;
+              const phaseRot = newPeakPhase - phase[p];
+
+              const lo = pIdx === 0 ? 0 : ((peaks[pIdx - 1] + p) >> 1) + 1;
+              const hi = pIdx === peakCount - 1 ? halfN : ((p + peaks[pIdx + 1]) >> 1);
+              for (let k = lo; k <= hi; k++) {
+                synthPhase[k] = phase[k] + phaseRot;
+              }
+            }
+          }
+        }
+
+        if (doFormantWarp) {
+          const eps = 1e-8;
+          for (let k = 0; k <= halfN; k++) {
+            const lm = Math.log(mag[k] + eps);
+            cepRe[k] = lm;
+            cepIm[k] = 0;
+            if (k > 0 && k < halfN) {
+              cepRe[N - k] = lm;
+              cepIm[N - k] = 0;
+            }
+          }
+          fftRadix2(cepRe, cepIm, true);
+
+          const taper = Math.max(4, Math.floor(cepCutoff * 0.25));
+          const cutEnd = cepCutoff + taper;
+          for (let q = cepCutoff; q <= halfN; q++) {
+            let w = 0;
+            if (q < cutEnd) {
+              w = 0.5 * (1 + Math.cos((Math.PI * (q - cepCutoff)) / taper));
+            }
+            cepRe[q] *= w;
+            cepIm[q] = 0;
+            if (q > 0 && q < halfN) {
+              cepRe[N - q] *= w;
+              cepIm[N - q] = 0;
+            }
+          }
+          for (let q = 0; q < cepCutoff; q++) {
+            cepIm[q] = 0;
+            if (q > 0) cepIm[N - q] = 0;
+          }
+
+          fftRadix2(cepRe, cepIm, false);
+          for (let k = 0; k <= halfN; k++) envLog[k] = cepRe[k];
+
+          for (let k = 1; k < halfN; k++) {
+            const srcK = k / envWarp;
+            let warpedLog;
+            if (srcK <= 0) {
+              warpedLog = envLog[0];
+            } else if (srcK >= halfN) {
+              warpedLog = envLog[halfN] - (srcK - halfN) * 0.08;
+            } else {
+              const ki = Math.floor(srcK);
+              const kf = srcK - ki;
+              warpedLog = envLog[ki] * (1 - kf) + envLog[ki + 1] * kf;
+            }
+            const deltaLog = Math.max(-2.6, Math.min(2.6, warpedLog - envLog[k]));
+            mag[k] *= Math.exp(deltaLog);
+          }
+        }
+
+        prevPhase.set(phase);
+        prevMag.set(mag);
+
+        re[0] = mag[0] * Math.cos(synthPhase[0]);
+        im[0] = 0;
+        re[halfN] = mag[halfN] * Math.cos(synthPhase[halfN]);
+        im[halfN] = 0;
+        for (let k = 1; k < halfN; k++) {
+          const m = mag[k];
+          const sp = synthPhase[k];
+          const rv = m * Math.cos(sp);
+          const iv = m * Math.sin(sp);
+          re[k] = rv;
+          im[k] = iv;
+          re[N - k] = rv;
+          im[N - k] = -iv;
+        }
+
+        fftRadix2(re, im, true);
+
+        for (let i = 0; i < N; i++) {
+          const w = win[i];
+          stretched[synPos + i] += re[i] * w;
+          normW[synPos + i] += w * w;
         }
       }
 
-      // Normalize overlap-add energy to prevent gain fluctuations
-      for (let i = 0; i < n; i++) {
-        const w = weights[i];
-        if (w > 0.1) dest[i] /= w;
+      const stretchedFloat = new Float32Array(stretchedLen);
+      for (let i = 0; i < stretchedLen; i++) {
+        const w = normW[i];
+        stretchedFloat[i] = w > 1e-4 ? stretched[i] / w : 0;
+      }
+
+      let resampSrc = stretchedFloat;
+      if (pitchRatio > 1.01) {
+        const aaCutoff = Math.min(sr * 0.45, (sr * 0.46) / pitchRatio);
+        resampSrc = applyLowpassArray(stretchedFloat, sr, aaCutoff);
+      }
+
+      const out = ctx.createBuffer(1, n, sr);
+      const dest = out.getChannelData(0);
+      if (Math.abs(pitchRatio - 1) < 1e-5) {
+        for (let i = 0; i < n; i++) {
+          const idx = i + pad;
+          dest[i] = idx < resampSrc.length ? resampSrc[idx] : 0;
+        }
+      } else {
+        for (let i = 0; i < n; i++) {
+          const pos = pad + i * pitchRatio;
+          dest[i] = interpSample(resampSrc, pos);
+        }
       }
 
       let peak = 0;
@@ -569,7 +1156,7 @@
         const a = Math.abs(dest[i]);
         if (a > peak) peak = a;
       }
-      if (peak > 1) {
+      if (peak > 0.99) {
         const g = 0.98 / peak;
         for (let i = 0; i < n; i++) dest[i] *= g;
       }
@@ -580,14 +1167,17 @@
       const st = Number(semitones) || 0;
       if (Math.abs(st) < 1e-4) return buf;
       const ratio = Math.pow(2, st / 12);
-      const src = buf.getChannelData(0);
-      const n = src.length;
+      const rawSrc = buf.getChannelData(0);
+      const n = rawSrc.length;
       const sr = buf.sampleRate;
+      const src = ratio > 1.01 ? applyLowpassArray(rawSrc, sr, (sr * 0.46) / ratio) : rawSrc;
+
       const ctx = ensureAudioCtx();
       const out = ctx.createBuffer(1, n, sr);
       const dest = out.getChannelData(0);
-      const grain = Math.max(64, Math.floor(sr * 0.045));
-      const hop = Math.max(32, Math.floor(grain / 2));
+      const weights = new Float32Array(n);
+      const grain = Math.max(128, Math.floor(sr * 0.045));
+      const hop = Math.max(32, Math.floor(grain / 4));
       const win = new Float32Array(grain);
       for (let i = 0; i < grain; i++) {
         win[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (grain - 1));
@@ -595,13 +1185,16 @@
       for (let t = 0; t < n; t += hop) {
         const center = t;
         for (let i = 0; i < grain; i++) {
-          const oi = t + i - Math.floor(grain / 4);
+          const oi = t + i - Math.floor(grain / 2);
           if (oi < 0 || oi >= n) continue;
-          dest[oi] += interpSample(src, center + (i - grain / 2) * ratio) * win[i];
+          const w = win[i];
+          dest[oi] += interpSample(src, center + (i - grain / 2) * ratio) * w;
+          weights[oi] += w;
         }
       }
       let peak = 0;
       for (let i = 0; i < n; i++) {
+        if (weights[i] > 1e-4) dest[i] /= weights[i];
         const a = Math.abs(dest[i]);
         if (a > peak) peak = a;
       }
@@ -616,15 +1209,14 @@
       if (opts && typeof opts === 'object') {
         const mode = opts.mode || opts.pitchMode || 'hq';
         const cents = opts.cents != null ? opts.cents : (opts.pitchCents || 0);
-        if (mode === 'granular') return pitchShiftGranular(buf, semitones);
-        return pitchShiftPhaseVocoder(buf, semitones, cents);
+        if (mode === 'granular') return pitchShiftGranular(buf, (Number(semitones) || 0) + (Number(cents) || 0) / 100);
+        return pitchShiftPhaseVocoder(buf, semitones, cents, opts);
       }
-      // Default to HQ phase-vocoder while preserving backward-compatible signature
       return pitchShiftPhaseVocoder(buf, semitones, 0);
     }
 
     /* -------------------------------------------------------------
-       Harmonizer & Multi-Voice Choir Synthesis
+       Harmonizer & Multi-Voice Choir Synthesis (Formant-Preserving)
        ------------------------------------------------------------- */
     function applyHarmonizer(buf, fx) {
       const mix = Number(fx.harmonyMix) || 0;
@@ -649,29 +1241,39 @@
       const dest = out.getChannelData(0);
       const src = buf.getChannelData(0);
 
-      // Render harmony voices
-      const harmonyBuffers = intervals.map((st) => pitchShiftPhaseVocoder(buf, st, 0));
-      const voiceGain = (1 / intervals.length) * mix;
+      const harmonyBuffers = intervals.map((st, idx) =>
+        pitchShiftPhaseVocoder(buf, st, (idx % 2 === 0 ? 4 : -4), { preserveFormants: true })
+      );
+      const voiceGain = (1 / Math.sqrt(intervals.length)) * mix;
 
+      let peak = 0;
       for (let i = 0; i < n; i++) {
         let harmSum = 0;
         for (let v = 0; v < harmonyBuffers.length; v++) {
           harmSum += harmonyBuffers[v].getChannelData(0)[i];
         }
-        dest[i] = src[i] * (1 - mix * 0.45) + harmSum * voiceGain;
+        const s = src[i] * (1 - mix * 0.4) + harmSum * voiceGain;
+        dest[i] = s;
+        const a = Math.abs(s);
+        if (a > peak) peak = a;
+      }
+      if (peak > 0.98) {
+        const g = 0.96 / peak;
+        for (let i = 0; i < n; i++) dest[i] *= g;
       }
 
       return out;
     }
 
     /* -------------------------------------------------------------
-       16-Band Vocoder Engine
+       High-Clarity PolyBLEP 8/16/24-Band Vocoder Engine
        ------------------------------------------------------------- */
     function applyVocoder(buf, fx) {
       const mix = Number(fx.vocoderMix) || 0;
       if (mix <= 0.001) return buf;
       const carrierType = fx.vocoderCarrier || 'saw';
-      const numBands = Number(fx.vocoderBands) === 8 ? 8 : 16;
+      const rawBands = Number(fx.vocoderBands);
+      const numBands = rawBands === 8 ? 8 : (rawBands === 24 ? 24 : 16);
       const ctx = ensureAudioCtx();
       const sr = buf.sampleRate;
       const n = buf.length;
@@ -679,82 +1281,128 @@
       const dest = out.getChannelData(0);
       const modSrc = buf.getChannelData(0);
 
-      // Logarithmically spaced band frequencies from 150Hz to 5500Hz
-      const minF = 160;
-      const maxF = 5600;
+      const minF = 110;
+      const maxF = Math.min(7600, sr * 0.42);
       const centerFreqs = [];
       for (let b = 0; b < numBands; b++) {
-        const f = minF * Math.pow(maxF / minF, b / (numBands - 1));
-        centerFreqs.push(f);
+        centerFreqs.push(minF * Math.pow(maxF / minF, b / (numBands - 1)));
       }
 
-      // Generate synthesizer carrier signal
       const carrier = new Float32Array(n);
-      const baseFreq = 130; // ~C3 pitch
-      for (let i = 0; i < n; i++) {
-        const t = i / sr;
-        if (carrierType === 'pulse') {
-          carrier[i] = (i % Math.floor(sr / baseFreq) < Math.floor(sr / baseFreq / 4)) ? 0.7 : -0.7;
-        } else if (carrierType === 'chord') {
-          // Major triad carrier
-          const s1 = Math.sin(2 * Math.PI * baseFreq * t);
-          const s2 = Math.sin(2 * Math.PI * (baseFreq * 1.25) * t);
-          const s3 = Math.sin(2 * Math.PI * (baseFreq * 1.5) * t);
-          carrier[i] = (s1 + s2 + s3) / 3;
-        } else if (carrierType === 'noise') {
-          carrier[i] = (Math.random() * 2 - 1) * 0.7;
-        } else {
-          // Sawtooth default
-          const phase = (t * baseFreq) % 1;
-          carrier[i] = (2 * phase - 1) * 0.75;
+      if (carrierType === 'pulse') {
+        const baseFreq = 110;
+        const dt = baseFreq / sr;
+        const pw = 0.25;
+        let phase = 0;
+        for (let i = 0; i < n; i++) {
+          let v = phase < pw ? 1 : -1;
+          v += polyBlep(phase, dt);
+          let p2 = phase - pw;
+          if (p2 < 0) p2 += 1;
+          v -= polyBlep(p2, dt);
+          carrier[i] = v * 0.65;
+          phase += dt;
+          if (phase >= 1) phase -= 1;
+        }
+      } else if (carrierType === 'chord') {
+        const freqs = [130.81, 155.56, 196.0];
+        const phases = [0, 0.33, 0.66];
+        const dts = freqs.map((f) => f / sr);
+        for (let i = 0; i < n; i++) {
+          let sum = 0;
+          for (let j = 0; j < 3; j++) {
+            let ph = phases[j];
+            let s = 2 * ph - 1 - polyBlep(ph, dts[j]);
+            sum += s;
+            ph += dts[j];
+            if (ph >= 1) ph -= 1;
+            phases[j] = ph;
+          }
+          carrier[i] = sum * 0.28;
+        }
+      } else if (carrierType === 'noise') {
+        for (let i = 0; i < n; i++) carrier[i] = (Math.random() * 2 - 1) * 0.7;
+      } else {
+        const baseFreq = 98;
+        const dt = baseFreq / sr;
+        let phase = 0;
+        for (let i = 0; i < n; i++) {
+          const v = 2 * phase - 1 - polyBlep(phase, dt);
+          carrier[i] = v * 0.72;
+          phase += dt;
+          if (phase >= 1) phase -= 1;
         }
       }
 
-      // Filterbank bandpass & envelope tracking
       const vocoderOut = new Float32Array(n);
-      const q = numBands === 8 ? 4 : 8;
-      const envSmooth = Math.exp(-1 / (0.008 * sr));
+      const q = numBands === 8 ? 3.8 : (numBands === 24 ? 9.5 : 6.8);
+      const envAttack = Math.exp(-1 / (0.004 * sr));
+      const envRelease = Math.exp(-1 / (0.018 * sr));
+      const bandScale = numBands === 8 ? 2.4 : (numBands === 24 ? 1.85 : 2.1);
 
       for (let b = 0; b < numBands; b++) {
         const cf = centerFreqs[b];
-        const w0 = 2 * Math.PI * cf / sr;
+        const w0 = (2 * Math.PI * cf) / sr;
         const alpha = Math.sin(w0) / (2 * q);
-        const b0 = alpha;
-        const b1 = 0;
-        const b2 = -alpha;
         const a0 = 1 + alpha;
-        const a1 = -2 * Math.cos(w0);
-        const a2 = 1 - alpha;
+        const nb0 = alpha / a0;
+        const nb2 = -alpha / a0;
+        const na1 = (-2 * Math.cos(w0)) / a0;
+        const na2 = (1 - alpha) / a0;
 
-        // Modulator analysis pass
-        let mx1 = 0, mx2 = 0, my1 = 0, my2 = 0;
-        let cx1 = 0, cx2 = 0, cy1 = 0, cy2 = 0;
+        let mx1a = 0, mx2a = 0, my1a = 0, my2a = 0;
+        let mx1b = 0, mx2b = 0, my1b = 0, my2b = 0;
+        let cx1a = 0, cx2a = 0, cy1a = 0, cy2a = 0;
+        let cx1b = 0, cx2b = 0, cy1b = 0, cy2b = 0;
         let env = 0;
 
         for (let i = 0; i < n; i++) {
-          // Modulator bandpass
           const mx0 = modSrc[i];
-          const my0 = (b0 * mx0 + b1 * mx1 + b2 * mx2 - a1 * my1 - a2 * my2) / a0;
-          mx2 = mx1; mx1 = mx0;
-          my2 = my1; my1 = my0;
+          const mya = nb0 * mx0 + nb2 * mx2a - na1 * my1a - na2 * my2a;
+          mx2a = mx1a; mx1a = mx0; my2a = my1a; my1a = mya;
+          const myb = nb0 * mya + nb2 * mx2b - na1 * my1b - na2 * my2b;
+          mx2b = mx1b; mx1b = mya; my2b = my1b; my1b = myb;
 
-          // Envelope follower (rectify + smooth)
-          const rect = Math.abs(my0);
-          env = envSmooth * env + (1 - envSmooth) * rect;
+          const rect = Math.abs(myb);
+          env = rect > env ? (envAttack * env + (1 - envAttack) * rect) : (envRelease * env + (1 - envRelease) * rect);
 
-          // Carrier bandpass
           const cx0 = carrier[i];
-          const cy0 = (b0 * cx0 + b1 * cx1 + b2 * cx2 - a1 * cy1 - a2 * cy2) / a0;
-          cx2 = cx1; cx1 = cx0;
-          cy2 = cy1; cy1 = cy0;
+          const cya = nb0 * cx0 + nb2 * cx2a - na1 * cy1a - na2 * cy2a;
+          cx2a = cx1a; cx1a = cx0; cy2a = cy1a; cy1a = cya;
+          const cyb = nb0 * cya + nb2 * cx2b - na1 * cy1b - na2 * cy2b;
+          cx2b = cx1b; cx1b = cya; cy2b = cy1b; cy1b = cyb;
 
-          vocoderOut[i] += cy0 * env * 2.2;
+          vocoderOut[i] += cyb * env * bandScale;
         }
       }
 
-      // Blend wet vocoder with dry source
+      const hpW0 = (2 * Math.PI * Math.min(5200, sr * 0.4)) / sr;
+      const hpCos = Math.cos(hpW0);
+      const hpAlpha = Math.sin(hpW0) / Math.SQRT2;
+      const hpA0 = 1 + hpAlpha;
+      const hb0 = ((1 + hpCos) * 0.5) / hpA0;
+      const hb1 = -(1 + hpCos) / hpA0;
+      const hb2 = hb0;
+      const ha1 = (-2 * hpCos) / hpA0;
+      const ha2 = (1 - hpAlpha) / hpA0;
+      let hx1 = 0, hx2 = 0, hy1 = 0, hy2 = 0;
+
+      let peak = 0;
       for (let i = 0; i < n; i++) {
-        dest[i] = modSrc[i] * (1 - mix) + vocoderOut[i] * mix;
+        const mx0 = modSrc[i];
+        const hy0 = hb0 * mx0 + hb1 * hx1 + hb2 * hx2 - ha1 * hy1 - ha2 * hy2;
+        hx2 = hx1; hx1 = mx0; hy2 = hy1; hy1 = hy0;
+
+        const wet = vocoderOut[i] + hy0 * 0.22;
+        const blended = mx0 * (1 - mix) + wet * mix;
+        dest[i] = blended;
+        const a = Math.abs(blended);
+        if (a > peak) peak = a;
+      }
+
+      if (peak > 0.98) {
+        const g = 0.96 / peak;
+        for (let i = 0; i < n; i++) dest[i] *= g;
       }
 
       return out;
@@ -783,14 +1431,42 @@
       return { cols, mins, maxs, length: n };
     }
 
+    /* -------------------------------------------------------------
+       Acoustic Reverb Impulse (Pre-delay + Early Reflections + HF Damping)
+       ------------------------------------------------------------- */
     function makeImpulse(ctx, seconds, decay, size) {
-      const len = Math.max(1, Math.floor(ctx.sampleRate * seconds * (0.5 + size * 0.5)));
+      const sr = ctx.sampleRate;
+      const sz = clampNum(size, 0.1, 1, 0.45);
+      const dec = clampNum(decay, 0.2, 6, 1.4);
+      const len = Math.max(1, Math.floor(sr * seconds * (0.5 + sz * 0.5)));
       const chCount = Math.min(2, Math.max(1, ctx.destination && ctx.destination.channelCount ? ctx.destination.channelCount : 2));
-      const impulse = ctx.createBuffer(chCount, len, ctx.sampleRate);
+      const impulse = ctx.createBuffer(chCount, len, sr);
+      const preDelay = Math.min(Math.floor(len * 0.15), Math.floor((0.008 + sz * 0.022) * sr));
+
+      const erTapsL = [0.004, 0.011, 0.019, 0.029, 0.037, 0.049];
+      const erTapsR = [0.006, 0.013, 0.023, 0.031, 0.043, 0.053];
+
       for (let c = 0; c < chCount; c++) {
         const ch = impulse.getChannelData(c);
-        for (let i = 0; i < len; i++) {
-          ch[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 1.5 + decay);
+        const taps = c === 0 ? erTapsL : erTapsR;
+        for (let tIdx = 0; tIdx < taps.length; tIdx++) {
+          const idx = preDelay + Math.floor(taps[tIdx] * sz * sr);
+          if (idx > 0 && idx < len) {
+            const sign = (tIdx + c) % 2 === 0 ? 1 : -1;
+            ch[idx] += sign * (0.45 / (1 + tIdx * 0.45));
+          }
+        }
+
+        let lpState = 0;
+        const tailLen = Math.max(1, len - preDelay);
+        for (let i = preDelay; i < len; i++) {
+          const prog = (i - preDelay) / tailLen;
+          const env = Math.pow(1 - prog, 1.6 + dec * 0.85);
+          const damp = 0.18 + prog * 0.64;
+          const white = Math.random() * 2 - 1;
+          lpState = lpState * damp + white * (1 - damp);
+          const onset = i - preDelay < sr * 0.012 ? (i - preDelay) / (sr * 0.012) : 1;
+          ch[i] += lpState * env * onset * 0.85;
         }
       }
       return impulse;
@@ -805,7 +1481,6 @@
 
       let head = input;
 
-      // Stage 0A: Hum Notch Filter (50Hz or 60Hz) — only when not already baked offline
       if (!opts.preBaked && fx.humNotch && (fx.humNotch === 50 || fx.humNotch === 60)) {
         const notch1 = ctx.createBiquadFilter();
         notch1.type = 'notch';
@@ -822,7 +1497,6 @@
         head = notch2;
       }
 
-      // Stage 0B: Sibilance De-Esser (4.5k - 9kHz peaking notch) — only when not already baked offline
       if (!opts.preBaked && (fx.deEssAmount || 0) > 0.001) {
         const deEsser = ctx.createBiquadFilter();
         deEsser.type = 'peaking';
@@ -836,28 +1510,28 @@
       const hp = ctx.createBiquadFilter();
       hp.type = 'highpass';
       hp.frequency.value = Math.max(20, fx.highpass);
-      hp.Q.value = 0.7;
+      hp.Q.value = 0.707;
 
       const lp = ctx.createBiquadFilter();
       lp.type = 'lowpass';
       lp.frequency.value = Math.min(20000, fx.lowpass);
-      lp.Q.value = 0.7;
+      lp.Q.value = 0.707;
 
-      const formantRatio = Math.pow(2, (fx.formant || 0) / 12);
+      const eqFormantScale = opts.preBaked ? Math.pow(2, ((fx.formant || 0) * 0.33) / 12) : Math.pow(2, (fx.formant || 0) / 12);
       const bass = ctx.createBiquadFilter();
       bass.type = 'lowshelf';
-      bass.frequency.value = 120 * formantRatio;
+      bass.frequency.value = Math.max(40, Math.min(500, 120 * eqFormantScale));
       bass.gain.value = fx.bass || 0;
 
       const mid = ctx.createBiquadFilter();
       mid.type = 'peaking';
-      mid.frequency.value = 1000 * formantRatio;
+      mid.frequency.value = Math.max(200, Math.min(4000, 1000 * eqFormantScale));
       mid.Q.value = 1;
       mid.gain.value = fx.mid || 0;
 
       const treble = ctx.createBiquadFilter();
       treble.type = 'highshelf';
-      treble.frequency.value = 4000 * formantRatio;
+      treble.frequency.value = Math.max(1500, Math.min(12000, 4000 * eqFormantScale));
       treble.gain.value = fx.treble || 0;
 
       head.connect(hp);
@@ -875,7 +1549,7 @@
         wetG.gain.value = fx.bpMix;
         const bp = ctx.createBiquadFilter();
         bp.type = 'bandpass';
-        bp.frequency.value = fx.bpFreq * formantRatio;
+        bp.frequency.value = Math.max(80, Math.min(12000, fx.bpFreq * eqFormantScale));
         bp.Q.value = Math.max(0.2, fx.bpQ);
         const merge = ctx.createGain();
         head.connect(dryG);
@@ -889,14 +1563,15 @@
       if ((fx.distortion || 0) > 0.001) {
         const shaper = ctx.createWaveShaper();
         const amount = fx.distortion;
-        const n = 256;
+        const n = 4096;
         const curve = new Float32Array(n);
+        const k = amount * 4;
         for (let i = 0; i < n; i++) {
-          const x = (i * 2) / n - 1;
-          curve[i] = ((1 + amount * 4) * x) / (1 + amount * 4 * Math.abs(x));
+          const x = (i * 2) / (n - 1) - 1;
+          curve[i] = ((1 + k) * x) / (1 + k * Math.abs(x));
         }
         shaper.curve = curve;
-        shaper.oversample = '2x';
+        shaper.oversample = '4x';
         head.connect(shaper);
         head = shaper;
       }
@@ -942,7 +1617,6 @@
         head = merge;
       }
 
-      // Harmonizer live detune branch if active (only when not already baked via Phase-Vocoder)
       if (!opts.preBaked && (fx.harmonyMix || 0) > 0.001 && fx.harmonyPreset && fx.harmonyPreset !== 'none') {
         const harmMerge = ctx.createGain();
         const dryBranch = ctx.createGain();
@@ -951,7 +1625,6 @@
         dryBranch.gain.value = 1 - hMix * 0.4;
         wetBranch.gain.value = hMix;
 
-        // Rich ensemble chorus-doubler for live auditioning
         const detuneDelay1 = ctx.createDelay(0.06);
         detuneDelay1.delayTime.value = 0.025;
         const detuneLfo = ctx.createOscillator();
@@ -992,12 +1665,47 @@
         head = merge;
       }
 
+      const canStereo = typeof ctx.createChannelMerger === 'function' &&
+        ctx.destination && ctx.destination.channelCount >= 2;
+
       function attachModDelay(from, mix, rate, baseDelay, depth) {
         if (mix <= 0.001) return from;
         const dry = ctx.createGain();
         const wet = ctx.createGain();
         dry.gain.value = 1 - mix * 0.7;
         wet.gain.value = mix * 0.7;
+        const merge = ctx.createGain();
+
+        if (canStereo) {
+          const delayL = ctx.createDelay(0.05);
+          const delayR = ctx.createDelay(0.05);
+          delayL.delayTime.value = baseDelay;
+          delayR.delayTime.value = baseDelay * 1.12;
+          const lfo = ctx.createOscillator();
+          lfo.type = 'sine';
+          lfo.frequency.value = rate;
+          const lfoGainL = ctx.createGain();
+          const lfoGainR = ctx.createGain();
+          lfoGainL.gain.value = depth;
+          lfoGainR.gain.value = -depth;
+          lfo.connect(lfoGainL);
+          lfo.connect(lfoGainR);
+          lfoGainL.connect(delayL.delayTime);
+          lfoGainR.connect(delayR.delayTime);
+          const chMerge = ctx.createChannelMerger(2);
+          from.connect(delayL);
+          from.connect(delayR);
+          delayL.connect(chMerge, 0, 0);
+          delayR.connect(chMerge, 0, 1);
+          chMerge.connect(wet);
+          from.connect(dry);
+          dry.connect(merge);
+          wet.connect(merge);
+          try { lfo.start(0); } catch (_) {}
+          nodes.push(lfo);
+          return merge;
+        }
+
         const delay = ctx.createDelay(0.05);
         delay.delayTime.value = baseDelay;
         const lfo = ctx.createOscillator();
@@ -1007,7 +1715,6 @@
         lfoGain.gain.value = depth;
         lfo.connect(lfoGain);
         lfoGain.connect(delay.delayTime);
-        const merge = ctx.createGain();
         from.connect(dry);
         from.connect(delay);
         delay.connect(wet);
@@ -1076,17 +1783,17 @@
           }
           if (hp && hp.frequency) hp.frequency.value = Math.max(20, nextFx.highpass || 20);
           if (lp && lp.frequency) lp.frequency.value = Math.min(20000, nextFx.lowpass || 20000);
-          const fRatio = Math.pow(2, (nextFx.formant || 0) / 12);
+          const fScale = opts.preBaked ? Math.pow(2, ((nextFx.formant || 0) * 0.33) / 12) : Math.pow(2, (nextFx.formant || 0) / 12);
           if (bass && bass.gain) {
-            bass.frequency.value = 120 * fRatio;
+            bass.frequency.value = Math.max(40, Math.min(500, 120 * fScale));
             bass.gain.value = nextFx.bass || 0;
           }
           if (mid && mid.gain) {
-            mid.frequency.value = 1000 * fRatio;
+            mid.frequency.value = Math.max(200, Math.min(4000, 1000 * fScale));
             mid.gain.value = nextFx.mid || 0;
           }
           if (treble && treble.gain) {
-            treble.frequency.value = 4000 * fRatio;
+            treble.frequency.value = Math.max(1500, Math.min(12000, 4000 * fScale));
             treble.gain.value = nextFx.treble || 0;
           }
           if (comp && comp.threshold) comp.threshold.value = nextFx.compressorThresh ?? -18;
@@ -1107,83 +1814,73 @@
     }
 
     /* -------------------------------------------------------------
-       Mastering: ITU-R BS.1770 LUFS Calculation & Normalization
+       Mastering: Exact ITU-R BS.1770-4 LUFS, 4x True Peak & Limiter
        ------------------------------------------------------------- */
     function computeLUFS(buf) {
-      if (!buf || !buf.length) return { lufs: -70, truePeakDb: -100, peak: 0 };
+      if (!buf || !buf.length) return { lufs: -70, truePeakDb: -100, peak: 0, truePeak: 0 };
       const sr = buf.sampleRate;
-      const data = buf.getChannelData(0);
-      const n = data.length;
+      const numCh = Math.min(2, buf.numberOfChannels);
+      const n = buf.length;
 
-      // Stage 1: High-shelf filter (gain +4dB, fc ~1500Hz)
-      const w0 = 2 * Math.PI * 1500 / sr;
-      const A = Math.pow(10, 4 / 40); // +4dB
-      const S = 1;
-      const alpha = Math.sin(w0) / 2 * Math.sqrt((A + 1 / A) * (1 / S - 1) + 2);
-      const b0 = A * ((A + 1) + (A - 1) * Math.cos(w0) + 2 * Math.sqrt(A) * alpha);
-      const b1 = -2 * A * ((A - 1) + (A + 1) * Math.cos(w0));
-      const b2 = A * ((A + 1) + (A - 1) * Math.cos(w0) - 2 * Math.sqrt(A) * alpha);
-      const a0 = (A + 1) - (A - 1) * Math.cos(w0) + 2 * Math.sqrt(A) * alpha;
-      const a1 = 2 * ((A - 1) - (A + 1) * Math.cos(w0));
-      const a2 = (A + 1) - (A - 1) * Math.cos(w0) - 2 * Math.sqrt(A) * alpha;
+      const { stage1: s1, stage2: s2 } = getBs1770KWeightCoeffs(sr);
 
-      // Stage 2: Highpass filter (RLB weighting, fc ~100Hz)
-      const w0_hp = 2 * Math.PI * 100 / sr;
-      const alpha_hp = Math.sin(w0_hp) / (2 * 0.707);
-      const b0_hp = (1 + Math.cos(w0_hp)) / 2;
-      const b1_hp = -(1 + Math.cos(w0_hp));
-      const b2_hp = (1 + Math.cos(w0_hp)) / 2;
-      const a0_hp = 1 + alpha_hp;
-      const a1_hp = -2 * Math.cos(w0_hp);
-      const a2_hp = 1 - alpha_hp;
-
-      let x1 = 0, x2 = 0, y1 = 0, y2 = 0;
-      let hp_x1 = 0, hp_x2 = 0, hp_y1 = 0, hp_y2 = 0;
+      const filteredChans = [];
       let peak = 0;
+      let truePeak = 0;
 
-      const filtered = new Float32Array(n);
-      for (let i = 0; i < n; i++) {
-        const x = data[i];
-        const absVal = Math.abs(x);
-        if (absVal > peak) peak = absVal;
+      for (let c = 0; c < numCh; c++) {
+        const data = buf.getChannelData(c);
+        const tpRes = computeTruePeakOfChannel(data);
+        if (tpRes.samplePeak > peak) peak = tpRes.samplePeak;
+        if (tpRes.truePeak > truePeak) truePeak = tpRes.truePeak;
 
-        // Stage 1
-        const y = (b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2) / a0;
-        x2 = x1; x1 = x;
-        y2 = y1; y1 = y;
+        const filtered = new Float32Array(n);
+        let x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+        let hp_x1 = 0, hp_x2 = 0, hp_y1 = 0, hp_y2 = 0;
 
-        // Stage 2
-        const hp_y = (b0_hp * y + b1_hp * hp_x1 + b2_hp * hp_x2 - a1_hp * hp_y1 - a2_hp * hp_y2) / a0_hp;
-        hp_x2 = hp_x1; hp_x1 = y;
-        hp_y2 = hp_y1; hp_y1 = hp_y;
+        for (let i = 0; i < n; i++) {
+          const x = data[i];
+          const y = s1.b0 * x + s1.b1 * x1 + s1.b2 * x2 - s1.a1 * y1 - s1.a2 * y2;
+          x2 = x1; x1 = x; y2 = y1; y1 = y;
 
-        filtered[i] = hp_y;
+          const hy = s2.b0 * y + s2.b1 * hp_x1 + s2.b2 * hp_x2 - s2.a1 * hp_y1 - s2.a2 * hp_y2;
+          hp_x2 = hp_x1; hp_x1 = y; hp_y2 = hp_y1; hp_y1 = hy;
+
+          filtered[i] = hy;
+        }
+        filteredChans.push(filtered);
       }
 
-      // 400ms gating blocks with 75% overlap (100ms step)
       const blockSize = Math.floor(0.4 * sr);
       const stepSize = Math.floor(0.1 * sr);
       const blockPowers = [];
 
       for (let pos = 0; pos + blockSize <= n; pos += stepSize) {
-        let sumSq = 0;
-        for (let i = 0; i < blockSize; i++) {
-          const s = filtered[pos + i];
-          sumSq += s * s;
+        let blockSum = 0;
+        for (let c = 0; c < numCh; c++) {
+          const flt = filteredChans[c];
+          let sumSq = 0;
+          for (let i = 0; i < blockSize; i++) {
+            const s = flt[pos + i];
+            sumSq += s * s;
+          }
+          blockSum += sumSq / blockSize;
         }
-        const z = sumSq / blockSize;
-        blockPowers.push(z);
+        blockPowers.push(blockSum);
       }
 
       if (!blockPowers.length) {
-        let sumSq = 0;
-        for (let i = 0; i < n; i++) sumSq += filtered[i] * filtered[i];
-        const z = sumSq / Math.max(1, n);
-        const lufs = -0.691 + 10 * Math.log10(Math.max(1e-9, z));
-        return { lufs, truePeakDb: linToDb(peak), peak };
+        let totalSum = 0;
+        for (let c = 0; c < numCh; c++) {
+          const flt = filteredChans[c];
+          let sumSq = 0;
+          for (let i = 0; i < n; i++) sumSq += flt[i] * flt[i];
+          totalSum += sumSq / Math.max(1, n);
+        }
+        const lufs = -0.691 + 10 * Math.log10(Math.max(1e-9, totalSum));
+        return { lufs, truePeakDb: linToDb(truePeak), peak, truePeak };
       }
 
-      // Absolute threshold gating: gamma_a = -70 LKFS
       const absThreshold = Math.pow(10, (-70 + 0.691) / 10);
       let sumAbs = 0;
       let countAbs = 0;
@@ -1195,12 +1892,11 @@
       }
 
       if (countAbs === 0) {
-        return { lufs: -70, truePeakDb: linToDb(peak), peak };
+        return { lufs: -70, truePeakDb: linToDb(truePeak), peak, truePeak };
       }
 
-      // Relative threshold gating: gamma_r = z_avg - 10 dB
       const avgPowerAbs = sumAbs / countAbs;
-      const relThreshold = avgPowerAbs * Math.pow(10, -10 / 10);
+      const relThreshold = avgPowerAbs * 0.1;
 
       let sumRel = 0;
       let countRel = 0;
@@ -1213,73 +1909,48 @@
 
       const finalPower = countRel > 0 ? sumRel / countRel : avgPowerAbs;
       const lufs = -0.691 + 10 * Math.log10(Math.max(1e-9, finalPower));
-      return { lufs, truePeakDb: linToDb(peak), peak };
+      return { lufs, truePeakDb: linToDb(truePeak), peak, truePeak };
     }
 
     function normalizeToLUFS(buf, targetLUFS, maxTruePeak = -1.0) {
       if (!buf || !isFinite(targetLUFS)) return buf;
-      const stats = computeLUFS(buf);
-      if (stats.lufs <= -69) return buf; // silence/near-silence
-      const deltaDb = targetLUFS - stats.lufs;
-      let gain = dbToLin(deltaDb);
-
-      // Check against true-peak ceiling
       const targetPeakLin = dbToLin(maxTruePeak);
-      if (stats.peak * gain > targetPeakLin) {
-        gain = targetPeakLin / stats.peak;
-      }
-
       const ctx = ensureAudioCtx();
-      const out = ctx.createBuffer(1, buf.length, buf.sampleRate);
-      const src = buf.getChannelData(0);
-      const dest = out.getChannelData(0);
-      for (let i = 0; i < src.length; i++) {
-        let s = src[i] * gain;
-        if (s > targetPeakLin) s = targetPeakLin;
-        else if (s < -targetPeakLin) s = -targetPeakLin;
-        dest[i] = s;
+      let cur = buf;
+
+      for (let pass = 0; pass < 3; pass++) {
+        const stats = computeLUFS(cur);
+        if (stats.lufs <= -69) return cur;
+        const deltaDb = targetLUFS - stats.lufs;
+        if (pass > 0 && Math.abs(deltaDb) <= 0.25) break;
+        const gain = dbToLin(Math.max(-24, Math.min(24, deltaDb)));
+        const numCh = cur.numberOfChannels;
+        const scaled = ctx.createBuffer(numCh, cur.length, cur.sampleRate);
+        for (let c = 0; c < numCh; c++) {
+          const src = cur.getChannelData(c);
+          const dest = scaled.getChannelData(c);
+          for (let i = 0; i < src.length; i++) dest[i] = src[i] * gain;
+        }
+        cur = applyLookaheadLimiter(scaled, targetPeakLin, { lookaheadSec: 0.005, releaseSec: 0.06 });
       }
-      return out;
+      return cur;
     }
 
     /* -------------------------------------------------------------
-       WAV Encoders (16-bit PCM and 24-bit Studio PCM)
+       WAV Encoders (TPDF-Dithered 16-bit PCM & Rounded 24-bit PCM)
+       Supports both mono and stereo buffers seamlessly
        ------------------------------------------------------------- */
-    function bufferToWav(buf) {
-      const numCh = 1;
+    function bufferToWav(buf, opts) {
+      opts = opts || {};
+      const numCh = Math.min(2, Math.max(1, buf.numberOfChannels || 1));
       const sr = buf.sampleRate;
-      const samples = buf.getChannelData(0);
-      const buffer = new ArrayBuffer(44 + samples.length * 2);
-      const view = new DataView(buffer);
-      const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)); };
-      writeStr(0, 'RIFF');
-      view.setUint32(4, 36 + samples.length * 2, true);
-      writeStr(8, 'WAVE');
-      writeStr(12, 'fmt ');
-      view.setUint32(16, 16, true);
-      view.setUint16(20, 1, true);
-      view.setUint16(22, numCh, true);
-      view.setUint32(24, sr, true);
-      view.setUint32(28, sr * numCh * 2, true);
-      view.setUint16(32, numCh * 2, true);
-      view.setUint16(34, 16, true);
-      writeStr(36, 'data');
-      view.setUint32(40, samples.length * 2, true);
-      let offset = 44;
-      for (let i = 0; i < samples.length; i++) {
-        let s = Math.max(-1, Math.min(1, samples[i]));
-        view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
-        offset += 2;
-      }
-      return new Blob([buffer], { type: 'audio/wav' });
-    }
+      const len = buf.length;
+      const chans = [];
+      for (let c = 0; c < numCh; c++) chans.push(buf.getChannelData(c));
+      const useDither = opts.dither !== false;
 
-    function bufferToWav24(buf) {
-      const numCh = 1;
-      const sr = buf.sampleRate;
-      const samples = buf.getChannelData(0);
-      const bytesPerSample = 3;
-      const dataSize = samples.length * bytesPerSample;
+      const bytesPerSample = 2;
+      const dataSize = len * numCh * bytesPerSample;
       const buffer = new ArrayBuffer(44 + dataSize);
       const view = new DataView(buffer);
       const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)); };
@@ -1288,29 +1959,74 @@
       writeStr(8, 'WAVE');
       writeStr(12, 'fmt ');
       view.setUint32(16, 16, true);
-      view.setUint16(20, 1, true); // PCM
+      view.setUint16(20, 1, true);
       view.setUint16(22, numCh, true);
       view.setUint32(24, sr, true);
       view.setUint32(28, sr * numCh * bytesPerSample, true);
       view.setUint16(32, numCh * bytesPerSample, true);
-      view.setUint16(34, 24, true); // 24-bit
+      view.setUint16(34, 16, true);
       writeStr(36, 'data');
       view.setUint32(40, dataSize, true);
+
       let offset = 44;
-      for (let i = 0; i < samples.length; i++) {
-        let s = Math.max(-1, Math.min(1, samples[i]));
-        const intVal = s < 0 ? Math.floor(s * 0x800000) : Math.floor(s * 0x7fffff);
-        view.setUint8(offset, intVal & 0xff);
-        view.setUint8(offset + 1, (intVal >> 8) & 0xff);
-        view.setUint8(offset + 2, (intVal >> 16) & 0xff);
-        offset += 3;
+      for (let i = 0; i < len; i++) {
+        for (let c = 0; c < numCh; c++) {
+          let s = chans[c][i];
+          if (useDither) {
+            s += (Math.random() - Math.random()) / 32768;
+          }
+          s = Math.max(-1, Math.min(1, s));
+          const intVal = Math.max(-32768, Math.min(32767, Math.round(s * 32767)));
+          view.setInt16(offset, intVal, true);
+          offset += 2;
+        }
+      }
+      return new Blob([buffer], { type: 'audio/wav' });
+    }
+
+    function bufferToWav24(buf) {
+      const numCh = Math.min(2, Math.max(1, buf.numberOfChannels || 1));
+      const sr = buf.sampleRate;
+      const len = buf.length;
+      const chans = [];
+      for (let c = 0; c < numCh; c++) chans.push(buf.getChannelData(c));
+
+      const bytesPerSample = 3;
+      const dataSize = len * numCh * bytesPerSample;
+      const buffer = new ArrayBuffer(44 + dataSize);
+      const view = new DataView(buffer);
+      const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)); };
+      writeStr(0, 'RIFF');
+      view.setUint32(4, 36 + dataSize, true);
+      writeStr(8, 'WAVE');
+      writeStr(12, 'fmt ');
+      view.setUint32(16, 16, true);
+      view.setUint16(20, 1, true);
+      view.setUint16(22, numCh, true);
+      view.setUint32(24, sr, true);
+      view.setUint32(28, sr * numCh * bytesPerSample, true);
+      view.setUint16(32, numCh * bytesPerSample, true);
+      view.setUint16(34, 24, true);
+      writeStr(36, 'data');
+      view.setUint32(40, dataSize, true);
+
+      let offset = 44;
+      for (let i = 0; i < len; i++) {
+        for (let c = 0; c < numCh; c++) {
+          const s = Math.max(-1, Math.min(1, chans[c][i]));
+          const intVal = Math.max(-8388608, Math.min(8388607, Math.round(s * 8388607)));
+          view.setUint8(offset, intVal & 0xff);
+          view.setUint8(offset + 1, (intVal >> 8) & 0xff);
+          view.setUint8(offset + 2, (intVal >> 16) & 0xff);
+          offset += 3;
+        }
       }
       return new Blob([buffer], { type: 'audio/wav' });
     }
 
     async function bufferToBase64Wav(buf) {
       if (!buf) return '';
-      const blob = bufferToWav(buf);
+      const blob = bufferToWav(buf, { dither: false });
       if (typeof blob.arrayBuffer === 'function') {
         const ab = await blob.arrayBuffer();
         const bytes = new Uint8Array(ab);
@@ -1400,7 +2116,7 @@
     }
 
     /* -------------------------------------------------------------
-       Procedural Demo Voice Synthesis (Zero-Bloat Vocal Phrases)
+       Procedural Demo Voice Synthesis (Time-Varying Formant Articulation)
        ------------------------------------------------------------- */
     const DEMO_VOICE_CATALOG = [
       { id: 'baritone', name: 'Baritone Narrative', emoji: '🎙️', desc: 'Warm male speech phrase' },
@@ -1414,23 +2130,29 @@
       return DEMO_VOICE_CATALOG.map((v) => ({ ...v }));
     }
 
-    // Digital 2-pole resonant bandpass filter for vocal formants
-    function runFormantResonator(input, sr, freq, bw, gain = 1) {
+    function runDynamicFormantResonator(input, sr, freqArr, bw, gain = 1) {
       const n = input.length;
       const out = new Float32Array(n);
-      const f = Math.max(80, Math.min(sr * 0.45, freq));
-      const r = Math.exp(-Math.PI * bw / sr);
-      const theta = 2 * Math.PI * f / sr;
-      const a1 = -2 * r * Math.cos(theta);
+      const r = Math.exp((-Math.PI * bw) / sr);
       const a2 = r * r;
-      const b0 = (1 - r) * Math.sqrt(1 - 2 * r * Math.cos(2 * theta) + r * r) * gain;
-
       let y1 = 0, y2 = 0;
-      for (let i = 0; i < n; i++) {
-        const y0 = b0 * input[i] - a1 * y1 - a2 * y2;
-        y2 = y1;
-        y1 = y0;
-        out[i] = y0;
+      let smoothF = freqArr[0] || 500;
+      const block = 64;
+
+      for (let start = 0; start < n; start += block) {
+        const end = Math.min(n, start + block);
+        const targetF = Math.max(80, Math.min(sr * 0.45, freqArr[start] || smoothF));
+        smoothF = smoothF * 0.72 + targetF * 0.28;
+        const theta = (2 * Math.PI * smoothF) / sr;
+        const a1 = -2 * r * Math.cos(theta);
+        const b0 = (1 - r) * Math.sqrt(Math.max(1e-6, 1 - 2 * r * Math.cos(2 * theta) + a2)) * gain;
+
+        for (let i = start; i < end; i++) {
+          const y0 = b0 * input[i] - a1 * y1 - a2 * y2;
+          y2 = y1;
+          y1 = y0;
+          out[i] = y0;
+        }
       }
       return out;
     }
@@ -1440,7 +2162,6 @@
       const sr = opts.sampleRate || (ctx && ctx.sampleRate) || 48000;
       const type = DEMO_VOICE_CATALOG.some((v) => v.id === voiceType) ? voiceType : 'baritone';
 
-      // Define phrase timings and syllable sequences for each archetype
       let syllables = [];
       let baseF0 = 110;
       let totalDuration = 3.6;
@@ -1449,7 +2170,6 @@
         baseF0 = 210;
         totalDuration = 3.7;
         syllables = [
-          // "Lis-ten to the har-mon-y of sound"
           { dur: 0.28, f: [340, 2200, 2900], pitch: 0, c: 'l', voiced: true },
           { dur: 0.24, f: [450, 1800, 2700], pitch: 2, c: 's', voiced: true },
           { dur: 0.28, f: [380, 1100, 2400], pitch: 4, c: 't', voiced: true },
@@ -1466,7 +2186,6 @@
         baseF0 = 145;
         totalDuration = 4.0;
         syllables = [
-          // "Once up-on a time in a dis-tant re-alm"
           { dur: 0.32, f: [550, 1050, 2400], pitch: 1, c: 'w', voiced: true },
           { dur: 0.26, f: [650, 1250, 2500], pitch: 3, c: 'p', voiced: true },
           { dur: 0.30, f: [500, 1100, 2400], pitch: 4, c: 'n', voiced: true },
@@ -1485,7 +2204,6 @@
         baseF0 = 120;
         totalDuration = 3.5;
         syllables = [
-          // "Se-cret whis-pers in the sha-dows"
           { dur: 0.34, f: [360, 2150, 2750], pitch: 0, c: 's', voiced: false },
           { dur: 0.28, f: [480, 1800, 2600], pitch: 1, c: 'k', voiced: false },
           { dur: 0.32, f: [380, 2000, 2700], pitch: 2, c: 'w', voiced: false },
@@ -1500,7 +2218,6 @@
         baseF0 = 128;
         totalDuration = 3.6;
         syllables = [
-          // "Comms on-line. Sys-tems rea-dy"
           { dur: 0.28, f: [550, 1100, 2300], pitch: 0, c: 'k', voiced: true },
           { dur: 0.26, f: [600, 1150, 2400], pitch: 0, c: 'm', voiced: true },
           { dur: 0.28, f: [500, 1100, 2350], pitch: 2, c: 'n', voiced: true },
@@ -1514,11 +2231,9 @@
           { dur: 0.45, f: [350, 2200, 2750], pitch: 0, c: 'd', voiced: true }
         ];
       } else {
-        // 'baritone' default
         baseF0 = 112;
         totalDuration = 3.8;
         syllables = [
-          // "Vox-clip stu-di-o trans-forms your voice"
           { dur: 0.30, f: [500, 1050, 2350], pitch: 0, c: 'v', voiced: true },
           { dur: 0.28, f: [360, 2050, 2600], pitch: 1, c: 'k', voiced: true },
           { dur: 0.15, pause: true },
@@ -1585,8 +2300,7 @@
             const breath = (Math.random() * 2 - 1) * 0.05;
             excitation[idx] = (pulse * 2 - 1) * 0.8 + breath;
           } else {
-            const noise = (Math.random() * 2 - 1);
-            excitation[idx] = noise * 0.75;
+            excitation[idx] = (Math.random() * 2 - 1) * 0.75;
           }
 
           if (pos < 0.08 && syl.c) {
@@ -1600,29 +2314,16 @@
         currentFrame += sylFrames;
       }
 
-      for (let i = 1; i < totalFrames; i++) {
-        if (f1Target[i] === 0) f1Target[i] = f1Target[i - 1] || 500;
-        if (f2Target[i] === 0) f2Target[i] = f2Target[i - 1] || 1500;
-        if (f3Target[i] === 0) f3Target[i] = f3Target[i - 1] || 2500;
-      }
-
-      let avgF1 = 0, avgF2 = 0, avgF3 = 0, activeCount = 0;
+      let lastF1 = 500, lastF2 = 1500, lastF3 = 2500;
       for (let i = 0; i < totalFrames; i++) {
-        if (ampEnvelope[i] > 0.05) {
-          avgF1 += f1Target[i];
-          avgF2 += f2Target[i];
-          avgF3 += f3Target[i];
-          activeCount++;
-        }
+        if (f1Target[i] > 0) lastF1 = f1Target[i]; else f1Target[i] = lastF1;
+        if (f2Target[i] > 0) lastF2 = f2Target[i]; else f2Target[i] = lastF2;
+        if (f3Target[i] > 0) lastF3 = f3Target[i]; else f3Target[i] = lastF3;
       }
-      activeCount = Math.max(1, activeCount);
-      avgF1 /= activeCount;
-      avgF2 /= activeCount;
-      avgF3 /= activeCount;
 
-      const res1 = runFormantResonator(excitation, sr, avgF1 || 500, 80, 1.2);
-      const res2 = runFormantResonator(excitation, sr, avgF2 || 1600, 110, 0.75);
-      const res3 = runFormantResonator(excitation, sr, avgF3 || 2600, 150, 0.45);
+      const res1 = runDynamicFormantResonator(excitation, sr, f1Target, 75, 1.2);
+      const res2 = runDynamicFormantResonator(excitation, sr, f2Target, 105, 0.78);
+      const res3 = runDynamicFormantResonator(excitation, sr, f3Target, 145, 0.45);
 
       const out = ctx.createBuffer(1, totalFrames, sr);
       const dest = out.getChannelData(0);
@@ -1790,40 +2491,50 @@
       const ctx = ensureAudioCtx();
       const sr = voiceBuf.sampleRate;
       const n = voiceBuf.length;
-      const out = ctx.createBuffer(1, n, sr);
-      const dest = out.getChannelData(0);
-      const voiceSrc = voiceBuf.getChannelData(0);
-
-      const soundscape = generateSoundscapeTrack(sceneId, n, sr, toneDb);
+      const numCh = voiceBuf.numberOfChannels;
+      const out = ctx.createBuffer(numCh, n, sr);
 
       const attackCoeff = Math.exp(-1 / (0.008 * sr));
       const releaseCoeff = Math.exp(-1 / (0.28 * sr));
-      let voiceEnv = 0;
 
-      let peak = 0;
+      const voiceCh0 = voiceBuf.getChannelData(0);
+      const voiceCh1 = numCh > 1 ? voiceBuf.getChannelData(1) : null;
+      const duckGains = new Float32Array(n);
+      let voiceEnv = 0;
       for (let i = 0; i < n; i++) {
-        const v = voiceSrc[i];
-        const absV = Math.abs(v);
+        let absV = Math.abs(voiceCh0[i]);
+        if (voiceCh1) {
+          const a1 = Math.abs(voiceCh1[i]);
+          if (a1 > absV) absV = a1;
+        }
         if (absV > voiceEnv) {
           voiceEnv = attackCoeff * voiceEnv + (1 - attackCoeff) * absV;
         } else {
           voiceEnv = releaseCoeff * voiceEnv + (1 - releaseCoeff) * absV;
         }
-
         const speechActivity = Math.min(1, voiceEnv * 3.5);
-        const duckGain = 1 - (speechActivity * duckAmount * 0.85);
+        duckGains[i] = 1 - (speechActivity * duckAmount * 0.85);
+      }
 
-        const ambSample = soundscape[i] * mix * duckGain;
-        const blended = v + ambSample;
-        dest[i] = blended;
-
-        const a = Math.abs(blended);
-        if (a > peak) peak = a;
+      let peak = 0;
+      for (let c = 0; c < numCh; c++) {
+        const soundscape = generateSoundscapeTrack(sceneId, n, sr, toneDb);
+        const voiceSrc = voiceBuf.getChannelData(c);
+        const dest = out.getChannelData(c);
+        for (let i = 0; i < n; i++) {
+          const blended = voiceSrc[i] + soundscape[i] * mix * duckGains[i];
+          dest[i] = blended;
+          const a = Math.abs(blended);
+          if (a > peak) peak = a;
+        }
       }
 
       if (peak > 0.95) {
         const limiter = 0.95 / peak;
-        for (let i = 0; i < n; i++) dest[i] *= limiter;
+        for (let c = 0; c < numCh; c++) {
+          const dest = out.getChannelData(c);
+          for (let i = 0; i < n; i++) dest[i] *= limiter;
+        }
       }
 
       return out;
@@ -1831,12 +2542,14 @@
 
     return {
       cloneBuffer,
+      removeDcOffset,
       concatBuffersWithCrossfade,
       toMonoBuffer,
       applyBufferGain,
       normalizeRecordingBuffer,
       peakOf,
       applyPeakLimiter,
+      applyLookaheadLimiter,
       reverseBuffer,
       findZeroCrossing,
       trimBuffer,
@@ -1845,6 +2558,7 @@
       applyNoiseGate,
       applyHumNotch,
       applyDeEsser,
+      applyFades,
       applyFadesAndCrush,
       pitchShiftKeepLength,
       pitchShiftPhaseVocoder,
@@ -1868,5 +2582,5 @@
     };
   }
 
-  root.VoxFx = { createFxEngine };
+  root.VoxFx = { createFxEngine, fftRadix2, softClipSample, computeTruePeakOfChannel };
 })(typeof window !== 'undefined' ? window : globalThis);
