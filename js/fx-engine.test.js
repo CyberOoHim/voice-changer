@@ -194,11 +194,15 @@ api.bufferToOpus(mono).then((opusBlob) => {
 
 // Test 11: Curated FX Presets catalog & preBaked buildFxChain validation
 const presetsRaw = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'fx-presets.json'), 'utf8'));
-if (!Array.isArray(presetsRaw.categories) || presetsRaw.categories.length !== 7 || !presetsRaw.categories.includes('FX & Utility')) {
+if (!Array.isArray(presetsRaw.categories) || presetsRaw.categories.length !== 8 || presetsRaw.categories[0] !== 'Podcast & Natural Voice' || !presetsRaw.categories.includes('FX & Utility')) {
   throw new Error('fx-presets.json categories invalid: ' + JSON.stringify(presetsRaw.categories));
 }
-if (!Array.isArray(presetsRaw.presets) || presetsRaw.presets.length < 60 || presetsRaw.presets.length > 70) {
-  throw new Error('Expected 60-70 curated presets, got ' + (presetsRaw.presets && presetsRaw.presets.length));
+if (!Array.isArray(presetsRaw.presets) || presetsRaw.presets.length < 80 || presetsRaw.presets.length > 95) {
+  throw new Error('Expected 80-95 curated presets, got ' + (presetsRaw.presets && presetsRaw.presets.length));
+}
+for (const reqId of ['natural-teen-male', 'natural-young-male', 'natural-mature-male', 'natural-senior-male', 'natural-teen-female', 'natural-young-female', 'natural-mature-female', 'natural-senior-female']) {
+  const found = presetsRaw.presets.find((p) => p.id === reqId && p.cat === 'Podcast & Natural Voice');
+  if (!found) throw new Error('Missing expected age/gender preset in Podcast & Natural Voice: ' + reqId);
 }
 const seenIds = new Set();
 let vocoderCount = 0;
@@ -493,6 +497,224 @@ if (silenceRes.buffer.duration > 1.2 || silenceRes.buffer.duration < 0.95) {
   const stereoWav24 = api.bufferToWav24(src);
   if (stereoWav.size !== 44 + src.length * 4) throw new Error('stereo WAV16 size mismatch: ' + stereoWav.size);
   if (stereoWav24.size !== 44 + src.length * 6) throw new Error('stereo WAV24 size mismatch: ' + stereoWav24.size);
+}
+
+// Test 24: Speaker F0 Auto-Detection (Baritone vs Alto)
+{
+  const sr = 48000;
+  function makeHarmonicVoice(f0, sec) {
+    const b = ctx.createBuffer(1, Math.floor(sr * sec), sr);
+    const d = b.getChannelData(0);
+    for (let i = 0; i < d.length; i++) {
+      const t = i / sr;
+      d[i] = 0.35 * Math.sin(2 * Math.PI * f0 * t)
+        + 0.22 * Math.sin(2 * Math.PI * 2 * f0 * t)
+        + 0.14 * Math.sin(2 * Math.PI * 3 * f0 * t);
+    }
+    return b;
+  }
+  const maleInfo = api.estimateSpeakerPitch(makeHarmonicVoice(115, 0.8));
+  const femaleInfo = api.estimateSpeakerPitch(makeHarmonicVoice(215, 0.8));
+  if (Math.abs(maleInfo.f0Hz - 115) > 8 || maleInfo.register !== 'male') {
+    throw new Error('estimateSpeakerPitch failed for male voice: ' + JSON.stringify(maleInfo));
+  }
+  if (Math.abs(femaleInfo.f0Hz - 215) > 10 || femaleInfo.register !== 'female') {
+    throw new Error('estimateSpeakerPitch failed for female voice: ' + JSON.stringify(femaleInfo));
+  }
+}
+
+// Test 25: Gender Transform Calibration (Prevents Chipmunk Overshift & Couples Formants)
+{
+  // Female speaker (215 Hz) selecting Feminine target should barely pitch-shift (no chipmunk)
+  const femOnFem = api.resolveGenderTransform(
+    { genderTarget: 'feminine', genderShift: 0.7 },
+    { speakerProfile: 'auto', detectedF0Hz: 215 }
+  );
+  if (Math.abs(femOnFem.pitchSemiDelta) > 1.5) {
+    throw new Error('Feminine target overshifted an already feminine speaker: ' + JSON.stringify(femOnFem));
+  }
+
+  // Male speaker (115 Hz) selecting Feminine target should raise F0 & VTL formants and add subtle air
+  const mascToFem = api.resolveGenderTransform(
+    { genderTarget: 'feminine', genderShift: 0.9 },
+    { speakerProfile: 'auto', detectedF0Hz: 115 }
+  );
+  if (mascToFem.pitchSemiDelta < 4.5 || mascToFem.formantSemiDelta < 1.5 || mascToFem.airDb <= 0) {
+    throw new Error('Male->Feminine gender transform too weak: ' + JSON.stringify(mascToFem));
+  }
+
+  // Female speaker (215 Hz) selecting Masculine target should lower F0 & VTL formants and boost chest warmth
+  const femToMasc = api.resolveGenderTransform(
+    { genderTarget: 'masculine', genderShift: -0.9 },
+    { speakerProfile: 'auto', detectedF0Hz: 215 }
+  );
+  if (femToMasc.pitchSemiDelta > -4.5 || femToMasc.formantSemiDelta > -1.5 || femToMasc.chestDb <= 0) {
+    throw new Error('Female->Masculine gender transform too weak: ' + JSON.stringify(femToMasc));
+  }
+}
+
+// Test 26: Natural Voice Mode with True-Envelope Formant & Sibilance Protection
+{
+  const sr = 48000;
+  const demo = api.synthesizeDemoVoice('baritone', { sampleRate: sr });
+  const shifted = api.pitchShiftKeepLength(demo, 5.5, {
+    mode: 'natural',
+    formantSemi: 2.4,
+    preserveFormants: true,
+    sibilanceProtect: 0.85,
+    speakerF0: 115
+  });
+  if (shifted.length !== demo.length) throw new Error('natural mode length mismatch');
+  const pk = api.peakOf(shifted);
+  if (!isFinite(pk) || pk < 0.05 || pk > 1.05) {
+    throw new Error('natural mode output peak invalid: ' + pk);
+  }
+}
+
+// Test 27: Spectral Denoiser improves SNR on noisy speech
+{
+  const sr = 48000;
+  const len = sr * 2;
+  const noisy = ctx.createBuffer(1, len, sr);
+  const nd = noisy.getChannelData(0);
+  // Deterministic pseudo-random hiss across entire clip + speech tone in second half
+  let seed = 1337;
+  const rand = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return (seed / 0xffffffff) * 2 - 1; };
+  for (let i = 0; i < len; i++) {
+    const hiss = rand() * 0.035;
+    const speech = i >= sr ? (0.35 * Math.sin(2 * Math.PI * 240 * i / sr) + 0.18 * Math.sin(2 * Math.PI * 720 * i / sr)) : 0;
+    nd[i] = hiss + speech;
+  }
+  const floorInfo = api.estimateNoiseFloorDb(noisy);
+  const floorDb = typeof floorInfo === 'number' ? floorInfo : floorInfo.noiseFloorDb;
+  if (!isFinite(floorDb) || floorDb < -50 || floorDb > -20) {
+    throw new Error('estimateNoiseFloorDb unexpected: ' + JSON.stringify(floorInfo));
+  }
+  const denoised = api.applySpectralDenoiser(noisy, { amount: 0.7 });
+  const dd = denoised.getChannelData(0);
+  const rmsRange = (arr, a, b) => {
+    let s = 0;
+    for (let i = a; i < b; i++) s += arr[i] * arr[i];
+    return Math.sqrt(s / (b - a));
+  };
+  const noiseBefore = rmsRange(nd, 4800, 40000);
+  const noiseAfter = rmsRange(dd, 4800, 40000);
+  const speechBefore = rmsRange(nd, sr + 4800, len - 4800);
+  const speechAfter = rmsRange(dd, sr + 4800, len - 4800);
+  if (noiseAfter > noiseBefore * 0.55) {
+    throw new Error('spectral denoiser did not attenuate background noise enough: ' + noiseBefore + ' -> ' + noiseAfter);
+  }
+  if (speechAfter < speechBefore * 0.65) {
+    throw new Error('spectral denoiser overly attenuated speech: ' + speechBefore + ' -> ' + speechAfter);
+  }
+}
+
+// Test 28: Vocal Clarity strips 45Hz plosive rumble while preserving/lifting 3.1kHz speech presence
+{
+  const sr = 48000;
+  const b = ctx.createBuffer(1, sr, sr);
+  const d = b.getChannelData(0);
+  for (let i = 0; i < sr; i++) {
+    d[i] = 0.25 * Math.sin(2 * Math.PI * 45 * i / sr) + 0.15 * Math.sin(2 * Math.PI * 3100 * i / sr);
+  }
+  const clarified = api.applyVocalClarity(b, { amount: 0.8 });
+  const cd = clarified.getChannelData(0);
+  function goertzel(arr, freq) {
+    let re = 0, im = 0;
+    for (let i = 12000; i < sr; i++) {
+      const ang = (2 * Math.PI * freq * i) / sr;
+      re += arr[i] * Math.cos(ang);
+      im -= arr[i] * Math.sin(ang);
+    }
+    return (2 * Math.hypot(re, im)) / (sr - 12000);
+  }
+  const ratioBefore = goertzel(d, 3100) / (goertzel(d, 45) + 1e-9);
+  const ratioAfter = goertzel(cd, 3100) / (goertzel(cd, 45) + 1e-9);
+  if (ratioAfter < ratioBefore * 1.4) {
+    throw new Error('applyVocalClarity failed to improve presence-to-rumble ratio: ' + ratioBefore + ' -> ' + ratioAfter);
+  }
+}
+
+// Test 29: Breathiness Layer gates cleanly on silence and adds air during speech
+{
+  const sr = 48000;
+  const b = ctx.createBuffer(1, sr, sr);
+  const d = b.getChannelData(0);
+  for (let i = sr / 2; i < sr; i++) {
+    d[i] = 0.3 * Math.sin(2 * Math.PI * 200 * i / sr);
+  }
+  const airy = api.applyBreathinessLayer(b, 0.5);
+  const ad = airy.getChannelData(0);
+  let silentPeak = 0;
+  for (let i = 0; i < sr / 2 - 2400; i++) {
+    const a = Math.abs(ad[i]);
+    if (a > silentPeak) silentPeak = a;
+  }
+  if (silentPeak > 0.005) {
+    throw new Error('applyBreathinessLayer leaked hiss into silence: ' + silentPeak);
+  }
+  if (api.peakOf(airy) < 0.25) {
+    throw new Error('applyBreathinessLayer lost voiced signal');
+  }
+}
+
+// Test 30: Off-thread DSP Worker executes bakePreview for Podcast Studio & Clear Lecture without hanging
+{
+  const workerReplies = [];
+  const workerSelf = {
+    importScripts(rel) {
+      const target = path.join(__dirname, rel);
+      vm.runInContext(fs.readFileSync(target, 'utf8'), workerCtxVm);
+    },
+    postMessage(payload) {
+      workerReplies.push(payload);
+    }
+  };
+  workerSelf.self = workerSelf;
+  const workerCtxVm = vm.createContext({
+    self: workerSelf,
+    importScripts: workerSelf.importScripts,
+    Float32Array, Float64Array, Int16Array, Uint8Array, Uint32Array, DataView, ArrayBuffer, Math, Number, String, Object, Array, Error, isFinite, console
+  });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, 'dsp-worker.js'), 'utf8'), workerCtxVm);
+
+  const podcastPreset = presetsRaw.presets.find((p) => p.id === 'podcast-studio');
+  const clearPreset = presetsRaw.presets.find((p) => p.id === 'clear-lecture');
+  const sampleBuf = api.synthesizeDemoVoice('baritone', { sampleRate: 48000 });
+  const inputArr = sampleBuf.getChannelData(0).slice();
+
+  workerSelf.onmessage({
+    data: {
+      type: 'bakePreview',
+      jobId: 1,
+      channelData: inputArr.slice(),
+      sampleRate: 48000,
+      fx: Object.assign({}, presetsRaw.defaultFx, podcastPreset.fx),
+      eco: false,
+      speakerProfile: 'auto',
+      detectedF0Hz: 115
+    }
+  });
+  workerSelf.onmessage({
+    data: {
+      type: 'bakePreview',
+      jobId: 2,
+      channelData: inputArr.slice(),
+      sampleRate: 48000,
+      fx: Object.assign({}, presetsRaw.defaultFx, clearPreset.fx),
+      eco: false,
+      speakerProfile: 'auto',
+      detectedF0Hz: 115
+    }
+  });
+  if (workerReplies.length !== 2) {
+    throw new Error('dsp-worker did not reply to bakePreview messages: ' + workerReplies.length);
+  }
+  for (const rep of workerReplies) {
+    if (rep.type !== 'bakeResult' || !rep.channelData || rep.channelData.length !== inputArr.length) {
+      throw new Error('dsp-worker returned invalid bakeResult: ' + JSON.stringify({ type: rep.type, len: rep.channelData && rep.channelData.length }));
+    }
+  }
 }
 
 console.log('fx-engine smoke ok', {

@@ -926,12 +926,527 @@
     }
 
     /* -------------------------------------------------------------
-       Phase-Locked STFT Phase Vocoder + Cepstral Formant Shifting
+       Automatic Speaker Pitch (F0) & Register Estimator
+       ------------------------------------------------------------- */
+    function estimateSpeakerPitch(buf) {
+      if (!buf || !buf.length) {
+        return { f0Hz: 0, confidence: 0, register: 'unknown', voicedFrames: 0 };
+      }
+      const sr = buf.sampleRate || 48000;
+      const src = buf.getChannelData(0);
+      const n = src.length;
+      const winSize = Math.max(512, Math.min(2048, Math.floor(0.04 * sr)));
+      if (n < winSize) {
+        return { f0Hz: 0, confidence: 0, register: 'unknown', voicedFrames: 0 };
+      }
+
+      const minLag = Math.max(8, Math.floor(sr / 360)); // 360 Hz ceiling
+      const maxLag = Math.min(winSize - 16, Math.floor(sr / 70)); // 70 Hz floor
+      const maxFrames = 48;
+      const step = Math.max(Math.floor(0.025 * sr), Math.floor((n - winSize) / maxFrames));
+
+      const f0s = [];
+      let confSum = 0;
+
+      for (let pos = 0; pos + winSize <= n && f0s.length < maxFrames; pos += step) {
+        let energy = 0;
+        let zcr = 0;
+        let mean = 0;
+        for (let i = 0; i < winSize; i++) mean += src[pos + i];
+        mean /= winSize;
+
+        for (let i = 0; i < winSize; i++) {
+          const v = src[pos + i] - mean;
+          energy += v * v;
+          if (i > 0) {
+            const p = src[pos + i - 1] - mean;
+            if ((p >= 0 && v < 0) || (p < 0 && v >= 0)) zcr++;
+          }
+        }
+        const rms = Math.sqrt(energy / winSize);
+        const zcrHz = (zcr * sr) / (2 * winSize);
+        if (rms < 0.008 || zcrHz > 3000) continue; // skip silence & pure fricatives
+
+        // Normalized autocorrelation (YIN-like cumulative mean normalized difference)
+        const cmnd = new Float64Array(maxLag + 1);
+        cmnd[0] = 1;
+        let runningSum = 0;
+        const corrLen = winSize - maxLag;
+        for (let tau = 1; tau <= maxLag; tau++) {
+          let diff = 0;
+          for (let i = 0; i < corrLen; i++) {
+            const d = (src[pos + i] - mean) - (src[pos + i + tau] - mean);
+            diff += d * d;
+          }
+          runningSum += diff;
+          cmnd[tau] = runningSum > 1e-12 ? (diff * tau) / runningSum : 1;
+        }
+
+        let bestTau = -1;
+        let bestVal = 1;
+        for (let tau = minLag; tau < maxLag; tau++) {
+          if (cmnd[tau] < 0.22 && cmnd[tau] <= cmnd[tau - 1] && cmnd[tau] <= cmnd[tau + 1]) {
+            bestTau = tau;
+            bestVal = cmnd[tau];
+            break; // first local dip below threshold avoids subharmonic octave errors
+          }
+          if (cmnd[tau] < bestVal) {
+            bestVal = cmnd[tau];
+            bestTau = tau;
+          }
+        }
+
+        if (bestTau >= minLag && bestTau < maxLag && bestVal < 0.38) {
+          const sL = cmnd[bestTau - 1];
+          const sC = cmnd[bestTau];
+          const sR = cmnd[bestTau + 1];
+          const denom = sL - 2 * sC + sR;
+          const shift = Math.abs(denom) > 1e-9 ? Math.max(-0.5, Math.min(0.5, 0.5 * (sL - sR) / denom)) : 0;
+          const f0 = sr / (bestTau + shift);
+          if (f0 >= 72 && f0 <= 355) {
+            f0s.push(f0);
+            confSum += Math.max(0, 1 - bestVal);
+          }
+        }
+      }
+
+      if (!f0s.length) {
+        return { f0Hz: 0, confidence: 0, register: 'unknown', voicedFrames: 0 };
+      }
+
+      f0s.sort((a, b) => a - b);
+      const medianF0 = f0s[Math.floor(f0s.length / 2)];
+      const confidence = Math.min(1, confSum / f0s.length);
+      let register = 'neutral';
+      if (medianF0 < 148) register = 'male';
+      else if (medianF0 > 182) register = 'female';
+
+      return { f0Hz: medianF0, confidence, register, voicedFrames: f0s.length };
+    }
+
+    /* -------------------------------------------------------------
+       Gender-Aware Voice Calibration (Coupled F0 + VTL + Glottal Tilt)
+       ------------------------------------------------------------- */
+    function resolveGenderTransform(fx, opts) {
+      fx = fx || {};
+      opts = opts || {};
+      const genderShift = clampNum(fx.genderShift != null ? fx.genderShift : 0, -1, 1, 0);
+      const genderTarget = String(fx.genderTarget || 'none');
+      const speakerProfile = String(opts.speakerProfile || 'auto');
+      const detectedF0 = Number(opts.detectedF0Hz || opts.speakerF0 || 0);
+
+      let sourceF0 = 155;
+      if (speakerProfile === 'male') sourceF0 = 115;
+      else if (speakerProfile === 'neutral') sourceF0 = 165;
+      else if (speakerProfile === 'female') sourceF0 = 215;
+      else if (detectedF0 >= 72 && detectedF0 <= 350) sourceF0 = detectedF0;
+
+      let pitchSemiDelta = 0;
+      let formantSemiDelta = 0;
+      let chestDb = 0;
+      let presenceDb = 0;
+      let airDb = 0;
+      let autoBreathiness = 0;
+
+      // Smart target-calibrated gender steering (prevents chipmunk/muddy overshift on matching speakers)
+      const hasTarget = genderTarget === 'masculine' || genderTarget === 'neutral' || genderTarget === 'feminine';
+      if (hasTarget) {
+        const targetHz = genderTarget === 'masculine' ? 108 : (genderTarget === 'feminine' ? 212 : 162);
+        const rawSemi = 12 * Math.log2(targetHz / Math.max(70, sourceF0));
+        // Softly compress extreme intervals so voice stays believably human
+        pitchSemiDelta += clampNum(rawSemi * 0.88, -7.5, 7.5, 0);
+        // Vocal-tract length (VTL) shifts ~15-20% (~2.6-3.4 st) between typical adult male & female tracts
+        const vtlBias = genderTarget === 'feminine' ? 0.45 : (genderTarget === 'masculine' ? -0.45 : 0);
+        formantSemiDelta += clampNum(pitchSemiDelta * 0.46 + vtlBias, -3.8, 3.8, 0);
+
+        if (genderTarget === 'feminine') {
+          chestDb -= 2.2;
+          presenceDb += 1.4;
+          airDb += 2.0;
+          autoBreathiness = 0.12;
+        } else if (genderTarget === 'masculine') {
+          chestDb += 2.8;
+          presenceDb += 0.6;
+          airDb -= 1.0;
+          autoBreathiness = 0;
+        } else {
+          chestDb += pitchSemiDelta < 0 ? 0.8 : -0.8;
+          presenceDb += 0.8;
+        }
+      }
+
+      // Manual continuous Gender Morph fader (-1 Masculine .. 0 Natural .. +1 Feminine)
+      // When a calibrated target is also active, treat genderShift as a gentle fine-trim rather than double-stacking.
+      if (Math.abs(genderShift) > 0.005) {
+        const effectiveF0 = sourceF0 * Math.pow(2, pitchSemiDelta / 12);
+        const headroomScale = genderShift > 0
+          ? clampNum((242 - effectiveF0) / 115, 0.22, 1.15, 1)
+          : clampNum((effectiveF0 - 88) / 95, 0.22, 1.15, 1);
+        const trimFactor = hasTarget ? 0.32 : 1.0;
+        const gPitch = genderShift * 5.2 * headroomScale * trimFactor;
+        const gFormant = genderShift * 3.1 * (hasTarget ? 0.35 * headroomScale : Math.max(0.45, headroomScale));
+        pitchSemiDelta = clampNum(pitchSemiDelta + gPitch, -8.5, 8.5, 0);
+        formantSemiDelta = clampNum(formantSemiDelta + gFormant, -4.8, 4.8, 0);
+
+        chestDb += (genderShift < 0 ? (-genderShift * 2.8) : (-genderShift * 2.4)) * trimFactor;
+        presenceDb += (genderShift > 0 ? (genderShift * 1.4) : (Math.abs(genderShift) * 0.5)) * trimFactor;
+        airDb += (genderShift > 0 ? (genderShift * 2.2) : (genderShift * 1.2)) * trimFactor;
+        if (genderShift > 0) autoBreathiness = Math.max(autoBreathiness, genderShift * 0.14);
+      }
+
+      const breathiness = clampNum((Number(fx.breathiness) || 0) + autoBreathiness, 0, 1, 0);
+      const targetF0 = sourceF0 * Math.pow(2, pitchSemiDelta / 12);
+
+      return {
+        active: Math.abs(pitchSemiDelta) > 0.01 || Math.abs(formantSemiDelta) > 0.01 || Math.abs(chestDb) > 0.05 || breathiness > 0.01,
+        pitchSemiDelta,
+        formantSemiDelta,
+        chestDb,
+        presenceDb,
+        airDb,
+        breathiness,
+        sourceF0,
+        targetF0
+      };
+    }
+
+    /* -------------------------------------------------------------
+       Spectral Noise Floor Estimator & On-Device Wiener Speech Denoiser
+       ------------------------------------------------------------- */
+    function estimateNoiseFloorDb(buf) {
+      if (!buf || !buf.length) return { noiseFloorDb: -70, recommendedDenoise: 0 };
+      const sr = buf.sampleRate || 48000;
+      const src = buf.getChannelData(0);
+      const n = src.length;
+      const frameLen = Math.max(256, Math.floor(0.025 * sr));
+      const frameRms = [];
+
+      for (let i = 0; i + frameLen <= n; i += frameLen) {
+        let sumSq = 0;
+        for (let j = 0; j < frameLen; j++) {
+          const s = src[i + j];
+          sumSq += s * s;
+        }
+        const rms = Math.sqrt(sumSq / frameLen);
+        if (rms > 1e-6) frameRms.push(rms);
+      }
+
+      if (!frameRms.length) return { noiseFloorDb: -80, recommendedDenoise: 0 };
+      frameRms.sort((a, b) => a - b);
+      const idx = Math.min(frameRms.length - 1, Math.max(0, Math.floor(frameRms.length * 0.12)));
+      const floorLin = frameRms[idx];
+      const noiseFloorDb = linToDb(floorLin);
+
+      let recommendedDenoise = 0;
+      if (noiseFloorDb > -58) {
+        recommendedDenoise = clampNum((noiseFloorDb + 60) / 36, 0.15, 0.85, 0.35);
+        recommendedDenoise = Math.round(recommendedDenoise * 20) / 20;
+      }
+      return { noiseFloorDb, recommendedDenoise };
+    }
+
+    function applySpectralDenoiser(buf, opts) {
+      opts = opts || {};
+      const amount = clampNum(opts.amount != null ? opts.amount : 0, 0, 1, 0);
+      if (!buf || !buf.length || amount <= 0.01) return buf;
+
+      const sr = buf.sampleRate;
+      const src = buf.getChannelData(0);
+      const n = src.length;
+      const ctx = ensureAudioCtx();
+
+      const N = 1024;
+      const halfN = N >> 1;
+      const hop = N >> 2; // 75% overlap
+      if (n < N) return buf;
+
+      const win = new Float64Array(N);
+      for (let i = 0; i < N; i++) win[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / N));
+
+      const numFrames = Math.ceil((n + N) / hop);
+      const re = new Float64Array(N);
+      const im = new Float64Array(N);
+
+      // Pass 1: Gather frame energies to estimate stationary noise spectrum from quietest 12% frames
+      const framePowers = [];
+      for (let f = 0; f < numFrames; f++) {
+        const pos = f * hop - (N >> 1);
+        let e = 0;
+        for (let i = 0; i < N; i++) {
+          const idx = pos + i;
+          const v = (idx >= 0 && idx < n) ? src[idx] * win[i] : 0;
+          e += v * v;
+        }
+        if (e > 1e-10) framePowers.push({ f, e });
+      }
+      if (framePowers.length < 4) return buf;
+
+      framePowers.sort((a, b) => a.e - b.e);
+      const quietCount = Math.max(4, Math.min(36, Math.ceil(framePowers.length * 0.14)));
+      const noisePow = new Float64Array(halfN + 1);
+
+      for (let q = 0; q < quietCount; q++) {
+        const pos = framePowers[q].f * hop - (N >> 1);
+        for (let i = 0; i < N; i++) {
+          const idx = pos + i;
+          re[i] = (idx >= 0 && idx < n) ? src[idx] * win[i] : 0;
+          im[i] = 0;
+        }
+        fftRadix2(re, im, false);
+        for (let k = 0; k <= halfN; k++) {
+          noisePow[k] += re[k] * re[k] + im[k] * im[k];
+        }
+      }
+      for (let k = 0; k <= halfN; k++) {
+        noisePow[k] = (noisePow[k] / quietCount) * (1.05 + amount * 1.15) + 1e-12;
+      }
+
+      // Pass 2: Decision-Directed Wiener suppression (prevents musical-noise warble)
+      const outAccum = new Float64Array(n + N);
+      const normW = new Float64Array(n + N);
+      const prevGain = new Float64Array(halfN + 1);
+      const prevGamma = new Float64Array(halfN + 1);
+      const gainBuf = new Float64Array(halfN + 1);
+      prevGain.fill(1);
+      prevGamma.fill(1);
+
+      const alphaDD = 0.94;
+      const minGain = dbToLin(-(10 + amount * 18)); // gentle floor preserves speech naturalness
+      const pad = N >> 1;
+
+      for (let f = 0; f < numFrames; f++) {
+        const pos = f * hop - pad;
+        for (let i = 0; i < N; i++) {
+          const idx = pos + i;
+          re[i] = (idx >= 0 && idx < n) ? src[idx] * win[i] : 0;
+          im[i] = 0;
+        }
+        fftRadix2(re, im, false);
+
+        for (let k = 0; k <= halfN; k++) {
+          const magSq = re[k] * re[k] + im[k] * im[k];
+          const gamma = Math.min(200, magSq / noisePow[k]);
+          const xi = Math.max(0, alphaDD * (prevGain[k] * prevGain[k] * prevGamma[k]) + (1 - alphaDD) * Math.max(0, gamma - 1));
+          const wiener = xi / (1 + xi);
+          const shaped = Math.pow(Math.max(minGain, wiener), 0.65 + amount * 0.6);
+          gainBuf[k] = (1 - amount) + amount * Math.max(minGain, Math.min(1, shaped));
+          prevGamma[k] = gamma;
+        }
+
+        // Mild 3-bin frequency smoothing eliminates isolated tonal chirps
+        for (let k = 0; k <= halfN; k++) {
+          const gL = k > 0 ? gainBuf[k - 1] : gainBuf[k];
+          const gC = gainBuf[k];
+          const gR = k < halfN ? gainBuf[k + 1] : gainBuf[k];
+          const g = 0.2 * gL + 0.6 * gC + 0.2 * gR;
+          prevGain[k] = g;
+          re[k] *= g;
+          im[k] *= g;
+          if (k > 0 && k < halfN) {
+            re[N - k] = re[k];
+            im[N - k] = -im[k];
+          }
+        }
+
+        fftRadix2(re, im, true);
+        const outBase = pos + pad;
+        for (let i = 0; i < N; i++) {
+          const oi = outBase + i;
+          if (oi >= 0 && oi < outAccum.length) {
+            const w = win[i];
+            outAccum[oi] += re[i] * w;
+            normW[oi] += w * w;
+          }
+        }
+      }
+
+      const out = ctx.createBuffer(1, n, sr);
+      const dest = out.getChannelData(0);
+      for (let i = 0; i < n; i++) {
+        const w = normW[i + pad];
+        dest[i] = w > 1e-4 ? outAccum[i + pad] / w : src[i];
+      }
+      return out;
+    }
+
+    /* -------------------------------------------------------------
+       Vocal Clarity & Podcast Speech Polish (Plosive HPF + Mud Cut +
+       Presence Lift + Air Sheen + Smooth Speech Leveler)
+       ------------------------------------------------------------- */
+    function runBiquad(input, b0, b1, b2, a1, a2) {
+      const n = input.length;
+      const out = new Float32Array(n);
+      let x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+      for (let i = 0; i < n; i++) {
+        const x0 = input[i];
+        const y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+        x2 = x1; x1 = x0;
+        y2 = y1; y1 = y0;
+        out[i] = y0;
+      }
+      return out;
+    }
+
+    function applyPeakingArray(input, sr, freq, q, gainDb) {
+      if (Math.abs(gainDb) < 0.05) return input;
+      const fc = Math.max(40, Math.min(sr * 0.45, freq));
+      const A = Math.pow(10, gainDb / 40);
+      const w0 = (2 * Math.PI * fc) / sr;
+      const cosW = Math.cos(w0);
+      const alpha = Math.sin(w0) / (2 * Math.max(0.2, q));
+      const a0 = 1 + alpha / A;
+      return runBiquad(
+        input,
+        (1 + alpha * A) / a0,
+        (-2 * cosW) / a0,
+        (1 - alpha * A) / a0,
+        (-2 * cosW) / a0,
+        (1 - alpha / A) / a0
+      );
+    }
+
+    function applyHighpassArray(input, sr, cutoffHz) {
+      const fc = Math.max(20, Math.min(sr * 0.44, cutoffHz));
+      const w0 = (2 * Math.PI * fc) / sr;
+      const cosW = Math.cos(w0);
+      const alpha = Math.sin(w0) / Math.SQRT2;
+      const a0 = 1 + alpha;
+      return runBiquad(
+        input,
+        ((1 + cosW) * 0.5) / a0,
+        -(1 + cosW) / a0,
+        ((1 + cosW) * 0.5) / a0,
+        (-2 * cosW) / a0,
+        (1 - alpha) / a0
+      );
+    }
+
+    function applyHighShelfArray(input, sr, freq, gainDb) {
+      if (Math.abs(gainDb) < 0.05) return input;
+      const fc = Math.max(1000, Math.min(sr * 0.45, freq));
+      const A = Math.pow(10, gainDb / 40);
+      const w0 = (2 * Math.PI * fc) / sr;
+      const cosW = Math.cos(w0);
+      const alpha = (Math.sin(w0) / 2) * Math.sqrt(2);
+      const sqA = Math.sqrt(A);
+      const a0 = (A + 1) - (A - 1) * cosW + 2 * sqA * alpha;
+      return runBiquad(
+        input,
+        (A * ((A + 1) + (A - 1) * cosW + 2 * sqA * alpha)) / a0,
+        (-2 * A * ((A - 1) + (A + 1) * cosW)) / a0,
+        (A * ((A + 1) + (A - 1) * cosW - 2 * sqA * alpha)) / a0,
+        (2 * ((A - 1) - (A + 1) * cosW)) / a0,
+        ((A + 1) - (A - 1) * cosW - 2 * sqA * alpha) / a0
+      );
+    }
+
+    function applyVocalClarity(buf, opts) {
+      opts = opts || {};
+      const amount = clampNum(opts.amount != null ? opts.amount : 0, 0, 1, 0);
+      if (!buf || !buf.length || amount <= 0.01) return buf;
+
+      const sr = buf.sampleRate;
+      const src = buf.getChannelData(0);
+      const n = src.length;
+      const ctx = ensureAudioCtx();
+
+      // 1. Plosive & sub-rumble high-pass (78 Hz)
+      let x = applyHighpassArray(src, sr, 65 + amount * 22);
+      // 2. Boxy low-mid mud reduction (280 Hz)
+      x = applyPeakingArray(x, sr, 280, 1.15, -3.4 * amount);
+      // 3. Speech intelligibility presence lift (3.1 kHz)
+      x = applyPeakingArray(x, sr, 3100, 1.05, 3.2 * amount);
+      // 4. Gentle condenser air sheen (9.5 kHz)
+      x = applyHighShelfArray(x, sr, 9500, 2.0 * amount);
+
+      // 5. Smooth speech leveler (avoids pulling up silent room noise floor)
+      const envAtk = Math.exp(-1 / (0.018 * sr));
+      const envRel = Math.exp(-1 / (0.18 * sr));
+      const floorLin = dbToLin(-46);
+      const targetRms = dbToLin(-18);
+      const maxBoost = 1 + amount * 0.9; // up to ~+5.5 dB on soft syllables
+      const out = ctx.createBuffer(1, n, sr);
+      const dest = out.getChannelData(0);
+
+      let envSq = 0;
+      let smoothGain = 1;
+      const gAtk = Math.exp(-1 / (0.025 * sr));
+      const gRel = Math.exp(-1 / (0.22 * sr));
+      let peak = 0;
+
+      for (let i = 0; i < n; i++) {
+        const s = x[i];
+        const s2 = s * s;
+        envSq = s2 > envSq ? (envAtk * envSq + (1 - envAtk) * s2) : (envRel * envSq + (1 - envRel) * s2);
+        const rms = Math.sqrt(envSq);
+
+        let desiredGain = 1;
+        if (rms > floorLin) {
+          const ratio = targetRms / (rms + 1e-6);
+          const comp = Math.pow(ratio, 0.35 * amount);
+          desiredGain = Math.max(0.55, Math.min(maxBoost, comp));
+        }
+        smoothGain = desiredGain < smoothGain
+          ? (gAtk * smoothGain + (1 - gAtk) * desiredGain)
+          : (gRel * smoothGain + (1 - gRel) * desiredGain);
+
+        const v = softClipSample(s * smoothGain, 0.94);
+        dest[i] = v;
+        const a = Math.abs(v);
+        if (a > peak) peak = a;
+      }
+
+      if (peak > 0.96) {
+        const g = 0.95 / peak;
+        for (let i = 0; i < n; i++) dest[i] *= g;
+      }
+      return out;
+    }
+
+    /* -------------------------------------------------------------
+       Speech-Correlated Glottal Breathiness / Intimate Air Layer
+       ------------------------------------------------------------- */
+    function applyBreathinessLayer(buf, breathiness) {
+      const amt = clampNum(breathiness, 0, 1, 0);
+      if (!buf || !buf.length || amt <= 0.01) return buf;
+      const sr = buf.sampleRate;
+      const src = buf.getChannelData(0);
+      const n = src.length;
+      const ctx = ensureAudioCtx();
+
+      // Band-shaped aspirated breath noise (3200 - 9000 Hz)
+      const rawNoise = new Float32Array(n);
+      for (let i = 0; i < n; i++) rawNoise[i] = Math.random() * 2 - 1;
+      let airNoise = applyHighpassArray(rawNoise, sr, 2800);
+      airNoise = applyLowpassArray(airNoise, sr, Math.min(9200, sr * 0.44));
+
+      const atk = Math.exp(-1 / (0.012 * sr));
+      const rel = Math.exp(-1 / (0.075 * sr));
+      const floor = dbToLin(-44);
+      const out = ctx.createBuffer(1, n, sr);
+      const dest = out.getChannelData(0);
+
+      let env = 0;
+      for (let i = 0; i < n; i++) {
+        const s = src[i];
+        const a = Math.abs(s);
+        env = a > env ? (atk * env + (1 - atk) * a) : (rel * env + (1 - rel) * a);
+        const gate = env > floor ? Math.min(1, (env - floor) / (floor * 3)) : 0;
+        dest[i] = softClipSample(s + airNoise[i] * env * gate * amt * 0.42, 0.96);
+      }
+      return out;
+    }
+
+    /* -------------------------------------------------------------
+       Phase-Locked STFT Phase Vocoder + Adaptive True-Envelope Formant
+       Shifting + Voiced/Unvoiced Sibilance Protection
        ------------------------------------------------------------- */
     function pitchShiftPhaseVocoder(buf, semitones, cents = 0, opts = {}) {
       const totalSemitones = (Number(semitones) || 0) + (Number(cents) || 0) / 100;
       const formantSemi = opts && opts.formantSemi != null ? Number(opts.formantSemi) : (opts && opts.formant != null ? Number(opts.formant) : 0);
       const preserveFormants = opts && opts.preserveFormants != null ? !!opts.preserveFormants : true;
+      const naturalMode = !opts || opts.mode !== 'hq';
+      const sibilanceProtect = clampNum(opts && opts.sibilanceProtect != null ? opts.sibilanceProtect : (naturalMode ? 0.72 : 0), 0, 1, 0);
 
       if (Math.abs(totalSemitones) < 1e-4 && Math.abs(formantSemi) < 1e-4) return buf;
 
@@ -954,6 +1469,14 @@
       const Hs = N >> 2;
       const HaExact = Hs / pitchRatio;
 
+      // Speaker-adaptive cepstral liftering cutoff prevents harmonic ripple on female voices
+      // and formant smearing on deep male voices
+      const speakerF0 = clampNum(opts && opts.speakerF0 ? opts.speakerF0 : 155, 80, 320, 155);
+      const adaptiveQuefrency = Math.round((sr / speakerF0) * 0.78);
+      const cepCutoff = naturalMode
+        ? Math.max(16, Math.min(Math.floor(halfN * 0.24), adaptiveQuefrency))
+        : Math.max(12, Math.min(Math.floor(halfN * 0.25), Math.round(sr / 220)));
+
       const win = new Float64Array(N);
       for (let i = 0; i < N; i++) {
         win[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / N));
@@ -973,16 +1496,57 @@
 
       const cepRe = doFormantWarp ? new Float64Array(N) : null;
       const cepIm = doFormantWarp ? new Float64Array(N) : null;
+      const logMagOrig = doFormantWarp ? new Float64Array(halfN + 1) : null;
       const envLog = doFormantWarp ? new Float64Array(halfN + 1) : null;
-      const cepCutoff = Math.max(12, Math.min(Math.floor(halfN * 0.25), Math.round(sr / 220)));
+      const prevDeltaLog = doFormantWarp ? new Float64Array(halfN + 1) : null;
 
       const peaks = new Int32Array(halfN + 1);
       const omegaBin = new Float64Array(halfN + 1);
       for (let k = 0; k <= halfN; k++) omegaBin[k] = (2 * Math.PI * k) / N;
 
+      // Frequency bin thresholds for voiced/unvoiced & sibilance protection
+      const sibStartBin = Math.max(8, Math.floor((4200 * N) / sr));
+      const sibFullBin = Math.max(sibStartBin + 4, Math.floor((6800 * N) / sr));
+      const voicedLowBin = Math.max(2, Math.floor((95 * N) / sr));
+      const voicedHighBin = Math.min(halfN - 2, Math.floor((3200 * N) / sr));
+
       const pad = N >> 1;
       const numFrames = Math.ceil((n + pad) / Math.max(1, HaExact)) + 1;
       let prevAnaPos = 0;
+
+      function computeLifteredEnvelope(logInput, outEnv) {
+        for (let k = 0; k <= halfN; k++) {
+          const lm = logInput[k];
+          cepRe[k] = lm;
+          cepIm[k] = 0;
+          if (k > 0 && k < halfN) {
+            cepRe[N - k] = lm;
+            cepIm[N - k] = 0;
+          }
+        }
+        fftRadix2(cepRe, cepIm, true);
+
+        const taper = Math.max(4, Math.floor(cepCutoff * 0.28));
+        const cutEnd = cepCutoff + taper;
+        for (let q = cepCutoff; q <= halfN; q++) {
+          let w = 0;
+          if (q < cutEnd) {
+            w = 0.5 * (1 + Math.cos((Math.PI * (q - cepCutoff)) / taper));
+          }
+          cepRe[q] *= w;
+          cepIm[q] = 0;
+          if (q > 0 && q < halfN) {
+            cepRe[N - q] *= w;
+            cepIm[N - q] = 0;
+          }
+        }
+        for (let q = 0; q < cepCutoff; q++) {
+          cepIm[q] = 0;
+          if (q > 0) cepIm[N - q] = 0;
+        }
+        fftRadix2(cepRe, cepIm, false);
+        for (let k = 0; k <= halfN; k++) outEnv[k] = cepRe[k];
+      }
 
       for (let f = 0; f < numFrames; f++) {
         const anaPos = Math.round(f * HaExact);
@@ -1000,15 +1564,21 @@
 
         let flux = 0;
         let totalEnergy = 0;
+        let lowBandE = 0;
+        let highBandE = 0;
         for (let k = 0; k <= halfN; k++) {
           const m = Math.hypot(re[k], im[k]);
           mag[k] = m;
           phase[k] = Math.atan2(im[k], re[k]);
           totalEnergy += m;
           if (k > 8 && m > prevMag[k]) flux += (m - prevMag[k]);
+          if (k >= voicedLowBin && k <= voicedHighBin) lowBandE += m;
+          else if (k >= sibStartBin) highBandE += m;
         }
 
-        const isTransient = (f === 0) || (totalEnergy > 1e-4 && flux / (totalEnergy + 1e-9) > 0.52);
+        const hfRatio = highBandE / (lowBandE + highBandE + 1e-9);
+        const isUnvoicedSibilant = sibilanceProtect > 0.05 && hfRatio > 0.42;
+        const isTransient = (f === 0) || (totalEnergy > 1e-4 && flux / (totalEnergy + 1e-9) > 0.48);
         const dHa = f === 0 ? HaExact : Math.max(1, anaPos - prevAnaPos);
         prevAnaPos = anaPos;
 
@@ -1040,60 +1610,61 @@
               const lo = pIdx === 0 ? 0 : ((peaks[pIdx - 1] + p) >> 1) + 1;
               const hi = pIdx === peakCount - 1 ? halfN : ((p + peaks[pIdx + 1]) >> 1);
               for (let k = lo; k <= hi; k++) {
-                synthPhase[k] = phase[k] + phaseRot;
+                // Keep unvoiced sibilance bins crisp with original local phase relationships
+                if (isUnvoicedSibilant && k >= sibStartBin) {
+                  synthPhase[k] = phase[k];
+                } else {
+                  synthPhase[k] = phase[k] + phaseRot;
+                }
               }
             }
           }
         }
 
         if (doFormantWarp) {
-          const eps = 1e-8;
+          const eps = 1e-7;
           for (let k = 0; k <= halfN; k++) {
-            const lm = Math.log(mag[k] + eps);
-            cepRe[k] = lm;
-            cepIm[k] = 0;
-            if (k > 0 && k < halfN) {
-              cepRe[N - k] = lm;
-              cepIm[N - k] = 0;
-            }
+            logMagOrig[k] = Math.log(mag[k] + eps);
           }
-          fftRadix2(cepRe, cepIm, true);
+          // Pass 1 cepstral envelope
+          computeLifteredEnvelope(logMagOrig, envLog);
 
-          const taper = Math.max(4, Math.floor(cepCutoff * 0.25));
-          const cutEnd = cepCutoff + taper;
-          for (let q = cepCutoff; q <= halfN; q++) {
-            let w = 0;
-            if (q < cutEnd) {
-              w = 0.5 * (1 + Math.cos((Math.PI * (q - cepCutoff)) / taper));
+          // Pass 2 True-Envelope refinement (hugs harmonic peaks instead of dipping into valleys)
+          if (naturalMode) {
+            for (let k = 0; k <= halfN; k++) {
+              if (envLog[k] > logMagOrig[k]) logMagOrig[k] = envLog[k];
             }
-            cepRe[q] *= w;
-            cepIm[q] = 0;
-            if (q > 0 && q < halfN) {
-              cepRe[N - q] *= w;
-              cepIm[N - q] = 0;
-            }
-          }
-          for (let q = 0; q < cepCutoff; q++) {
-            cepIm[q] = 0;
-            if (q > 0) cepIm[N - q] = 0;
+            computeLifteredEnvelope(logMagOrig, envLog);
           }
 
-          fftRadix2(cepRe, cepIm, false);
-          for (let k = 0; k <= halfN; k++) envLog[k] = cepRe[k];
+          // Smoothly attenuate formant warping on high-frequency sibilants/fricatives
+          const unvoicedAtten = isUnvoicedSibilant ? (1 - sibilanceProtect * 0.72) : 1;
 
           for (let k = 1; k < halfN; k++) {
-            const srcK = k / envWarp;
+            let binWeight = unvoicedAtten;
+            if (sibilanceProtect > 0.05 && k > sibStartBin) {
+              const sibT = Math.min(1, (k - sibStartBin) / Math.max(1, sibFullBin - sibStartBin));
+              binWeight *= (1 - sibT * sibilanceProtect * 0.65);
+            }
+
+            const effectiveWarp = 1 + (envWarp - 1) * binWeight;
+            const srcK = k / effectiveWarp;
             let warpedLog;
             if (srcK <= 0) {
               warpedLog = envLog[0];
             } else if (srcK >= halfN) {
-              warpedLog = envLog[halfN] - (srcK - halfN) * 0.08;
+              warpedLog = envLog[halfN] - (srcK - halfN) * 0.06;
             } else {
               const ki = Math.floor(srcK);
               const kf = srcK - ki;
               warpedLog = envLog[ki] * (1 - kf) + envLog[ki + 1] * kf;
             }
-            const deltaLog = Math.max(-2.6, Math.min(2.6, warpedLog - envLog[k]));
+            let deltaLog = Math.max(-2.2, Math.min(2.2, warpedLog - envLog[k]));
+            // Mild temporal smoothing suppresses frame-to-frame spectral flutter
+            if (naturalMode && f > 0) {
+              deltaLog = 0.76 * deltaLog + 0.24 * prevDeltaLog[k];
+            }
+            prevDeltaLog[k] = deltaLog;
             mag[k] *= Math.exp(deltaLog);
           }
         }
@@ -1207,12 +1778,12 @@
 
     function pitchShiftKeepLength(buf, semitones, opts) {
       if (opts && typeof opts === 'object') {
-        const mode = opts.mode || opts.pitchMode || 'hq';
+        const mode = opts.mode || opts.pitchMode || 'natural';
         const cents = opts.cents != null ? opts.cents : (opts.pitchCents || 0);
         if (mode === 'granular') return pitchShiftGranular(buf, (Number(semitones) || 0) + (Number(cents) || 0) / 100);
-        return pitchShiftPhaseVocoder(buf, semitones, cents, opts);
+        return pitchShiftPhaseVocoder(buf, semitones, cents, Object.assign({}, opts, { mode }));
       }
-      return pitchShiftPhaseVocoder(buf, semitones, 0);
+      return pitchShiftPhaseVocoder(buf, semitones, 0, { mode: 'natural' });
     }
 
     /* -------------------------------------------------------------
@@ -1517,22 +2088,25 @@
       lp.frequency.value = Math.min(20000, fx.lowpass);
       lp.Q.value = 0.707;
 
-      const eqFormantScale = opts.preBaked ? Math.pow(2, ((fx.formant || 0) * 0.33) / 12) : Math.pow(2, (fx.formant || 0) / 12);
+      const genderInfo = resolveGenderTransform(fx, opts);
+      const eqFormantScale = opts.preBaked
+        ? Math.pow(2, (((fx.formant || 0) + genderInfo.formantSemiDelta) * 0.25) / 12)
+        : Math.pow(2, ((fx.formant || 0) + genderInfo.formantSemiDelta) / 12);
       const bass = ctx.createBiquadFilter();
       bass.type = 'lowshelf';
-      bass.frequency.value = Math.max(40, Math.min(500, 120 * eqFormantScale));
-      bass.gain.value = fx.bass || 0;
+      bass.frequency.value = Math.max(40, Math.min(500, 145 * eqFormantScale));
+      bass.gain.value = (fx.bass || 0) + genderInfo.chestDb;
 
       const mid = ctx.createBiquadFilter();
       mid.type = 'peaking';
-      mid.frequency.value = Math.max(200, Math.min(4000, 1000 * eqFormantScale));
+      mid.frequency.value = Math.max(200, Math.min(4500, 1250 * eqFormantScale));
       mid.Q.value = 1;
-      mid.gain.value = fx.mid || 0;
+      mid.gain.value = (fx.mid || 0) + genderInfo.presenceDb;
 
       const treble = ctx.createBiquadFilter();
       treble.type = 'highshelf';
-      treble.frequency.value = Math.max(1500, Math.min(12000, 4000 * eqFormantScale));
-      treble.gain.value = fx.treble || 0;
+      treble.frequency.value = Math.max(1500, Math.min(12000, 5200 * eqFormantScale));
+      treble.gain.value = (fx.treble || 0) + genderInfo.airDb;
 
       head.connect(hp);
       hp.connect(lp);
@@ -1783,18 +2357,21 @@
           }
           if (hp && hp.frequency) hp.frequency.value = Math.max(20, nextFx.highpass || 20);
           if (lp && lp.frequency) lp.frequency.value = Math.min(20000, nextFx.lowpass || 20000);
-          const fScale = opts.preBaked ? Math.pow(2, ((nextFx.formant || 0) * 0.33) / 12) : Math.pow(2, (nextFx.formant || 0) / 12);
+          const nextGender = resolveGenderTransform(nextFx, nextOpts || opts);
+          const fScale = opts.preBaked
+            ? Math.pow(2, (((nextFx.formant || 0) + nextGender.formantSemiDelta) * 0.25) / 12)
+            : Math.pow(2, ((nextFx.formant || 0) + nextGender.formantSemiDelta) / 12);
           if (bass && bass.gain) {
-            bass.frequency.value = Math.max(40, Math.min(500, 120 * fScale));
-            bass.gain.value = nextFx.bass || 0;
+            bass.frequency.value = Math.max(40, Math.min(500, 145 * fScale));
+            bass.gain.value = (nextFx.bass || 0) + nextGender.chestDb;
           }
           if (mid && mid.gain) {
-            mid.frequency.value = Math.max(200, Math.min(4000, 1000 * fScale));
-            mid.gain.value = nextFx.mid || 0;
+            mid.frequency.value = Math.max(200, Math.min(4500, 1250 * fScale));
+            mid.gain.value = (nextFx.mid || 0) + nextGender.presenceDb;
           }
           if (treble && treble.gain) {
-            treble.frequency.value = Math.max(1500, Math.min(12000, 4000 * fScale));
-            treble.gain.value = nextFx.treble || 0;
+            treble.frequency.value = Math.max(1500, Math.min(12000, 5200 * fScale));
+            treble.gain.value = (nextFx.treble || 0) + nextGender.airDb;
           }
           if (comp && comp.threshold) comp.threshold.value = nextFx.compressorThresh ?? -18;
           if (comp && comp.ratio) comp.ratio.value = nextFx.compressorRatio ?? 3;
@@ -2555,6 +3132,12 @@
       trimBuffer,
       cutBufferRegion,
       trimSilence,
+      estimateSpeakerPitch,
+      resolveGenderTransform,
+      estimateNoiseFloorDb,
+      applySpectralDenoiser,
+      applyVocalClarity,
+      applyBreathinessLayer,
       applyNoiseGate,
       applyHumNotch,
       applyDeEsser,
@@ -2583,4 +3166,4 @@
   }
 
   root.VoxFx = { createFxEngine, fftRadix2, softClipSample, computeTruePeakOfChannel };
-})(typeof window !== 'undefined' ? window : globalThis);
+})(typeof window !== 'undefined' ? window : (typeof self !== 'undefined' ? self : globalThis));

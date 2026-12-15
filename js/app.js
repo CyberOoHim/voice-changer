@@ -48,8 +48,13 @@
     let DEFAULT_FX_VALUES = {
       pitchSemi: 0,
       pitchCents: 0,
-      pitchMode: 'hq',
+      pitchMode: 'natural',
       formant: 0,
+      preserveFormants: true,
+      sibilanceProtect: 0.72,
+      genderShift: 0,
+      genderTarget: 'none',
+      breathiness: 0,
       reverse: false,
       speed: 1,
       fadeIn: 0,
@@ -82,7 +87,9 @@
       gain: 1,
       compressorThresh: -18,
       compressorRatio: 3,
-      // Phase 1 Vocal Cleanup
+      // Pre-FX Vocal Cleanup & Speech Clarity
+      denoiseAmount: 0,
+      vocalClarity: 0,
       gateThreshold: -100,
       gateRelease: 0.05,
       deEssAmount: 0,
@@ -106,12 +113,23 @@
     let FX_META = [
       { group: 'Pitch & Formant', params: [
         { key: 'pitchMode', label: 'Pitch engine', type: 'select', options: [
-          { value: 'hq', label: 'Phase-Vocoder HQ (Artifact-Free)' },
-          { value: 'granular', label: 'Granular SOLA (Classic)' }
+          { value: 'natural', label: 'Natural Voice HD (True-Envelope Formant + Sibilance)' },
+          { value: 'hq', label: 'Phase-Vocoder HQ (Classic)' },
+          { value: 'granular', label: 'Granular SOLA (Fast)' }
         ]},
         { key: 'pitchSemi', label: 'Pitch', min: -12, max: 12, step: 0.1, unit: 'st' },
         { key: 'pitchCents', label: 'Fine tune', min: -100, max: 100, step: 1, unit: '¢' },
         { key: 'formant', label: 'Formant', min: -12, max: 12, step: 0.1, unit: 'st' },
+        { key: 'preserveFormants', label: 'Preserve natural formants', type: 'bool' },
+        { key: 'sibilanceProtect', label: 'Consonant & sibilance protect', min: 0, max: 1, step: 0.01, unit: '' },
+        { key: 'genderShift', label: 'Gender morph (-Masc / +Fem)', min: -1, max: 1, step: 0.02, unit: '' },
+        { key: 'genderTarget', label: 'Target gender register', type: 'select', options: [
+          { value: 'none', label: 'Manual / Off' },
+          { value: 'masculine', label: 'Masculine (~108 Hz)' },
+          { value: 'neutral', label: 'Gender Neutral (~162 Hz)' },
+          { value: 'feminine', label: 'Feminine (~212 Hz)' }
+        ]},
+        { key: 'breathiness', label: 'Breathiness & vocal air', min: 0, max: 1, step: 0.01, unit: '' },
         { key: 'reverse', label: 'Reverse', type: 'bool' }
       ]},
       { group: 'Harmonizer & Vocoder', params: [
@@ -125,7 +143,7 @@
           { value: 'choir-wide', label: 'Choir Ensemble (±12st, ±7st)' }
         ]},
         { key: 'harmonyMix', label: 'Harmonizer mix', min: 0, max: 1, step: 0.01, unit: '' },
-        { key: 'vocoderMix', label: '16-Band Vocoder mix', min: 0, max: 1, step: 0.01, unit: '' },
+        { key: 'vocoderMix', label: 'Vocoder mix', min: 0, max: 1, step: 0.01, unit: '' },
         { key: 'vocoderCarrier', label: 'Vocoder carrier', type: 'select', options: [
           { value: 'saw', label: 'Sawtooth Buzz (80 Hz)' },
           { value: 'pulse', label: 'Pulse Wave (110 Hz)' },
@@ -134,10 +152,13 @@
         ]},
         { key: 'vocoderBands', label: 'Vocoder bands', type: 'select', options: [
           { value: '8', label: '8 Bands (Vintage Lo-Fi)' },
-          { value: '16', label: '16 Bands (Studio Clean)' }
+          { value: '16', label: '16 Bands (Studio Clean)' },
+          { value: '24', label: '24 Bands (High Definition)' }
         ]}
       ]},
       { group: 'Vocal Cleanup Strip', params: [
+        { key: 'denoiseAmount', label: 'Spectral denoiser', min: 0, max: 1, step: 0.01, unit: '' },
+        { key: 'vocalClarity', label: 'Speech clarity & leveler', min: 0, max: 1, step: 0.01, unit: '' },
         { key: 'gateThreshold', label: 'Noise gate thresh', min: -100, max: -20, step: 1, unit: 'dB' },
         { key: 'gateRelease', label: 'Gate release', min: 0.02, max: 0.5, step: 0.01, unit: 's' },
         { key: 'deEssAmount', label: 'De-Esser amount', min: 0, max: 1, step: 0.01, unit: '' },
@@ -205,6 +226,23 @@
 
     /** Built-in voice presets — category used only for UI grouping */
     let BUILTIN_PRESETS = [
+      {"id":"podcast-studio","cat":"Podcast & Natural Voice","name":"Podcast Studio","emoji":"🎙️","desc":"Clean, level, broadcast-ready speech polish","fx":{"denoiseAmount":0.35,"vocalClarity":0.62,"highpass":78,"lowpass":15500,"bass":1.4,"mid":0.8,"treble":1.6,"deEssAmount":0.32,"deEssFreq":6500,"gateThreshold":-56,"compressorThresh":-19,"compressorRatio":3.2,"gain":1.08},"archetype":"podcast-studio"},
+      {"id":"warm-broadcast","cat":"Podcast & Natural Voice","name":"Warm Broadcast","emoji":"📻","desc":"Rich close-mic radio warmth with smooth presence","fx":{"denoiseAmount":0.28,"vocalClarity":0.48,"highpass":68,"lowpass":13800,"bass":2.6,"mid":1.2,"treble":0.9,"deEssAmount":0.36,"deEssFreq":6300,"gateThreshold":-55,"compressorThresh":-20,"compressorRatio":3.6,"gain":1.1},"archetype":"warm-broadcast-polish"},
+      {"id":"crisp-voiceover","cat":"Podcast & Natural Voice","name":"Crisp Voiceover","emoji":"🎬","desc":"Articulate commercial clarity & tight dynamics","fx":{"denoiseAmount":0.4,"vocalClarity":0.76,"highpass":85,"lowpass":16500,"bass":0.8,"mid":1.4,"treble":2.2,"deEssAmount":0.38,"deEssFreq":6800,"gateThreshold":-54,"compressorThresh":-18,"compressorRatio":3.8,"gain":1.1},"archetype":"crisp-voiceover"},
+      {"id":"clear-lecture","cat":"Podcast & Natural Voice","name":"Clear Lecture","emoji":"🎓","desc":"Room noise reduction & intelligible narration","fx":{"denoiseAmount":0.58,"vocalClarity":0.7,"highpass":92,"lowpass":14500,"bass":0.4,"mid":1.8,"treble":1.5,"deEssAmount":0.28,"deEssFreq":6600,"gateThreshold":-52,"compressorThresh":-21,"compressorRatio":3.4,"gain":1.12},"archetype":"clear-lecture"},
+      {"id":"natural-masculine","cat":"Podcast & Natural Voice","name":"Natural Masculine","emoji":"🗣️","desc":"Realistic deeper baritone with chest resonance","fx":{"pitchMode":"natural","preserveFormants":true,"sibilanceProtect":0.82,"genderShift":-0.68,"genderTarget":"masculine","breathiness":0.02,"vocalClarity":0.34,"denoiseAmount":0.22,"highpass":62,"deEssAmount":0.28,"compressorThresh":-19,"compressorRatio":3,"gain":1.08},"archetype":"natural-masculine"},
+      {"id":"natural-feminine","cat":"Podcast & Natural Voice","name":"Natural Feminine","emoji":"✨","desc":"Realistic lighter feminine timber with silky air","fx":{"pitchMode":"natural","preserveFormants":true,"sibilanceProtect":0.84,"genderShift":0.68,"genderTarget":"feminine","breathiness":0.16,"vocalClarity":0.38,"denoiseAmount":0.22,"highpass":88,"deEssAmount":0.34,"deEssFreq":6900,"compressorThresh":-19,"compressorRatio":2.8,"gain":1.06},"archetype":"natural-feminine"},
+      {"id":"gender-neutral","cat":"Podcast & Natural Voice","name":"Gender Neutral","emoji":"🌗","desc":"Balanced mid-register androgynous natural voice","fx":{"pitchMode":"natural","preserveFormants":true,"sibilanceProtect":0.82,"genderShift":0,"genderTarget":"neutral","breathiness":0.08,"vocalClarity":0.42,"denoiseAmount":0.22,"highpass":78,"deEssAmount":0.3,"compressorThresh":-19,"compressorRatio":2.9,"gain":1.06},"archetype":"gender-neutral"},
+      {"id":"male-to-female","cat":"Podcast & Natural Voice","name":"Masculine → Feminine","emoji":"🌸","desc":"Calibrated full vocal-tract & pitch feminization","fx":{"pitchMode":"natural","preserveFormants":true,"sibilanceProtect":0.86,"genderShift":0.9,"genderTarget":"feminine","breathiness":0.22,"vocalClarity":0.42,"denoiseAmount":0.24,"highpass":96,"deEssAmount":0.38,"deEssFreq":7000,"compressorThresh":-19,"compressorRatio":3,"gain":1.08},"archetype":"male-to-female"},
+      {"id":"female-to-male","cat":"Podcast & Natural Voice","name":"Feminine → Masculine","emoji":"🌲","desc":"Calibrated full vocal-tract & pitch masculinization","fx":{"pitchMode":"natural","preserveFormants":true,"sibilanceProtect":0.82,"genderShift":-0.9,"genderTarget":"masculine","breathiness":0.02,"vocalClarity":0.36,"denoiseAmount":0.24,"highpass":58,"deEssAmount":0.3,"deEssFreq":6300,"compressorThresh":-19,"compressorRatio":3.2,"gain":1.1},"archetype":"female-to-male"},
+      {"id":"natural-teen-male","cat":"Podcast & Natural Voice","name":"Teen Male","emoji":"🧑","desc":"Youthful 15–19 male voice with crisp, clear speech","fx":{"pitchMode":"natural","preserveFormants":true,"sibilanceProtect":0.82,"genderTarget":"neutral","genderShift":-0.22,"pitchSemi":-0.8,"formant":0.4,"vocalClarity":0.45,"denoiseAmount":0.2,"highpass":85,"lowpass":16500,"mid":1,"treble":1.2,"deEssAmount":0.28,"compressorThresh":-18,"compressorRatio":3,"gain":1.06},"archetype":"natural-teen-male"},
+      {"id":"natural-young-male","cat":"Podcast & Natural Voice","name":"Young Male (20s)","emoji":"🙋‍♂️","desc":"Fresh, energetic 20s male host with clear presence","fx":{"pitchMode":"natural","preserveFormants":true,"sibilanceProtect":0.82,"genderTarget":"masculine","pitchSemi":1.4,"formant":0.8,"vocalClarity":0.52,"denoiseAmount":0.2,"highpass":72,"lowpass":16000,"bass":0.8,"mid":1.2,"treble":1.2,"deEssAmount":0.3,"compressorThresh":-18,"compressorRatio":3.2,"gain":1.08},"archetype":"natural-young-male"},
+      {"id":"natural-mature-male","cat":"Podcast & Natural Voice","name":"Mature Male (40s)","emoji":"👨‍💼","desc":"Grounded mid-life baritone narrator with chest warmth","fx":{"pitchMode":"natural","preserveFormants":true,"sibilanceProtect":0.82,"genderTarget":"masculine","genderShift":-0.25,"formant":-0.6,"vocalClarity":0.48,"denoiseAmount":0.22,"highpass":58,"lowpass":13800,"bass":2.2,"mid":1,"treble":0.4,"deEssAmount":0.32,"deEssFreq":6300,"compressorThresh":-18,"compressorRatio":3.5,"gain":1.1},"archetype":"natural-mature-male"},
+      {"id":"natural-senior-male","cat":"Podcast & Natural Voice","name":"Senior Male (65+)","emoji":"👴","desc":"Warm, seasoned elder male storyteller with calm depth","fx":{"pitchMode":"natural","preserveFormants":true,"sibilanceProtect":0.8,"genderTarget":"masculine","pitchSemi":-1.4,"formant":-1.2,"speed":0.96,"breathiness":0.06,"vibrato":0.04,"vibratoRate":3.2,"vocalClarity":0.38,"denoiseAmount":0.2,"highpass":62,"lowpass":9200,"bass":2.4,"mid":1.4,"treble":-0.8,"deEssAmount":0.26,"compressorThresh":-19,"compressorRatio":3.2,"gain":1.08},"archetype":"natural-senior-male"},
+      {"id":"natural-teen-female","cat":"Podcast & Natural Voice","name":"Teen Female","emoji":"👧","desc":"Bright, lively 15–19 female voice with crisp clarity","fx":{"pitchMode":"natural","preserveFormants":true,"sibilanceProtect":0.86,"genderTarget":"feminine","pitchSemi":1.6,"formant":1.4,"breathiness":0.1,"vocalClarity":0.48,"denoiseAmount":0.2,"highpass":115,"lowpass":17000,"bass":-0.8,"mid":1,"treble":1.6,"deEssAmount":0.36,"deEssFreq":7100,"compressorThresh":-18,"compressorRatio":2.9,"gain":1.06},"archetype":"natural-teen-female"},
+      {"id":"natural-young-female","cat":"Podcast & Natural Voice","name":"Young Female (20s)","emoji":"🙋‍♀️","desc":"Fresh, articulate 20s female host with silky air","fx":{"pitchMode":"natural","preserveFormants":true,"sibilanceProtect":0.85,"genderTarget":"feminine","pitchSemi":0.6,"formant":0.6,"breathiness":0.12,"vocalClarity":0.54,"denoiseAmount":0.22,"highpass":100,"lowpass":16800,"bass":0.2,"mid":1.1,"treble":1.4,"deEssAmount":0.36,"deEssFreq":6900,"compressorThresh":-18,"compressorRatio":3,"gain":1.06},"archetype":"natural-young-female"},
+      {"id":"natural-mature-female","cat":"Podcast & Natural Voice","name":"Mature Female (40s)","emoji":"👩‍💼","desc":"Confident, rich alto female narrator with smooth warmth","fx":{"pitchMode":"natural","preserveFormants":true,"sibilanceProtect":0.84,"genderTarget":"feminine","pitchSemi":-1.6,"formant":-0.6,"breathiness":0.08,"vocalClarity":0.5,"denoiseAmount":0.24,"highpass":86,"lowpass":14800,"bass":1.6,"mid":1.2,"treble":0.8,"deEssAmount":0.34,"deEssFreq":6600,"compressorThresh":-18,"compressorRatio":3.3,"gain":1.08},"archetype":"natural-mature-female"},
+      {"id":"natural-senior-female","cat":"Podcast & Natural Voice","name":"Senior Female (65+)","emoji":"👵","desc":"Warm, gentle elder female storyteller with soft air","fx":{"pitchMode":"natural","preserveFormants":true,"sibilanceProtect":0.82,"genderTarget":"feminine","pitchSemi":-2.2,"formant":-0.9,"speed":0.96,"breathiness":0.14,"vibrato":0.05,"vibratoRate":3.5,"vocalClarity":0.36,"denoiseAmount":0.2,"highpass":92,"lowpass":9800,"bass":1,"mid":1.3,"treble":-0.6,"deEssAmount":0.28,"compressorThresh":-19,"compressorRatio":3,"gain":1.07},"archetype":"natural-senior-female"},
       {"id":"baby","cat":"Ages","name":"Baby","emoji":"👶","desc":"Tiny high-pitched infant","fx":{"pitchSemi":10,"formant":8.5,"speed":0.94,"highpass":220,"lowpass":11000,"treble":3.5,"mid":1.5,"vibrato":0.14,"vibratoRate":5.5,"compressorThresh":-20,"compressorRatio":2.5,"gain":1.05},"archetype":"tiny-infant"},
       {"id":"kid","cat":"Ages","name":"Kid","emoji":"🧒","desc":"Playful bright child","fx":{"pitchSemi":6,"formant":4.8,"speed":1.04,"highpass":130,"treble":2.5,"mid":1.8,"deEssAmount":0.2,"compressorThresh":-19,"compressorRatio":2.8,"gain":1.04},"archetype":"youthful-child"},
       {"id":"teen-boy","cat":"Ages","name":"Teen Boy","emoji":"👦","desc":"Cracking mid-register voice","fx":{"pitchSemi":1.2,"pitchCents":-25,"formant":0.5,"mid":2.8,"bass":-1.5,"highpass":85,"vibrato":0.12,"vibratoRate":3.6,"tremolo":0.12,"tremoloRate":3.2,"distortion":0.04,"gain":1.05},"archetype":"cracking-adolescent"},
@@ -274,7 +312,7 @@
       {"id":"reverse-vibe","cat":"FX & Utility","name":"Reverse","emoji":"↩️","desc":"Backwards oracle tape playback","fx":{"reverse":true,"reverbMix":0.26,"reverbSize":0.7,"reverbDecay":1.8,"delayMix":0.12,"delayTime":0.16,"gain":1.05},"archetype":"reversed-audio"}
     ];
 
-    let PRESET_CATS = ["Ages","Characters","Creatures","Devices","Lo-Fi","Spaces","FX & Utility"];
+    let PRESET_CATS = ["Podcast & Natural Voice","Ages","Characters","Creatures","Devices","Lo-Fi","Spaces","FX & Utility"];
 
     function allowPresetUrl(url) {
       if (!url || url === './fx-presets.json') return './fx-presets.json';
@@ -448,7 +486,14 @@
       skipMonitorWarn: false,
       visMode: 'waveform',
       xyAxisMode: 'pitch-formant',
-      lufsTarget: '-14',
+      lufsTarget: '-16',
+      micDeviceId: 'default',
+      captureMode: 'studio',
+      speakerProfile: 'auto',
+      detectedF0Hz: 0,
+      detectedRegister: 'unknown',
+      captureStats: null,
+      clipLatched: false,
       cueMarkers: [],
       selection: { active: false, start: 0, end: 0 },
       waveTool: 'seek',
@@ -464,7 +509,10 @@
         presetSearch: '',
         visMode: 'waveform',
         xyAxisMode: 'pitch-formant',
-        lufsTarget: '-14'
+        lufsTarget: '-16',
+        micDeviceId: 'default',
+        captureMode: 'studio',
+        speakerProfile: 'auto'
       }
     };
 
@@ -487,7 +535,20 @@
     let recordPeakFromScript = 0;
     let recordDest = null;
     let recordUsedLiveGain = false;
+    let recordWorkletNode = null;
+    let recordSilentGain = null;
+    let recordPcmChunks = [];
+    let recordPcmFrames = 0;
+    let recordUsingWorklet = false;
+    let recordWorkletLoaded = false;
+    let recordLivePeak = 0;
+    let recordLiveRms = 0;
+    let recordMaxPeakSession = 0;
     let meterSmoothPeak = 0;
+    let meterSmoothRms = 0;
+    let dspWorker = null;
+    let previewJobId = 0;
+    let deferredInstallPrompt = null;
     let persistTimer = 0;
     let xyDragging = false;
     /** FX history (not persisted — session only) */
@@ -508,9 +569,31 @@
        ========================================================= */
     const $ = (id) => document.getElementById(id);
     const els = {
+      btnInstallPwa: $('btnInstallPwa'),
+      iosInstallModal: $('iosInstallModal'),
+      iosInstallClose: $('iosInstallClose'),
       btnRecord: $('btnRecord'),
       btnLiveMonitor: $('btnLiveMonitor'),
+      micDeviceSelect: $('micDeviceSelect'),
+      btnRefreshMics: $('btnRefreshMics'),
+      btnCaptureStudio: $('btnCaptureStudio'),
+      btnCaptureClean: $('btnCaptureClean'),
+      captureModeHint: $('captureModeHint'),
+      genderDetails: $('genderDetails'),
+      genderShiftSlider: $('genderShiftSlider'),
+      genderShiftVal: $('genderShiftVal'),
+      genderTargetSelect: $('genderTargetSelect'),
+      speakerProfileSelect: $('speakerProfileSelect'),
+      breathinessSlider: $('breathinessSlider'),
+      breathinessVal: $('breathinessVal'),
+      genderCalibrationMeta: $('genderCalibrationMeta'),
+      btnResetGender: $('btnResetGender'),
       cleanupDetails: $('cleanupDetails'),
+      denoiseAmount: $('denoiseAmount'),
+      denoiseAmountVal: $('denoiseAmountVal'),
+      btnAutoLearnNoise: $('btnAutoLearnNoise'),
+      vocalClarity: $('vocalClarity'),
+      vocalClarityVal: $('vocalClarityVal'),
       gateThreshold: $('gateThreshold'),
       gateThresholdVal: $('gateThresholdVal'),
       btnAutoCalibrateGate: $('btnAutoCalibrateGate'),
@@ -528,7 +611,10 @@
       fileInput: $('fileInput'),
       dropzone: $('dropzone'),
       meterWrap: $('meterWrap'),
+      meterRmsBar: $('meterRmsBar'),
       meterBar: $('meterBar'),
+      meterDbReadout: $('meterDbReadout'),
+      meterClipBadge: $('meterClipBadge'),
       recTimer: $('recTimer'),
       micLevel: $('micLevel'),
       micLevelVal: $('micLevelVal'),
@@ -818,10 +904,25 @@
       return out;
     }
 
+    function resetAudioCtxInstance() {
+      if (audioCtx) {
+        try { audioCtx.onstatechange = null; } catch (_) {}
+        try { if (audioCtx.state !== 'closed') audioCtx.close().catch(() => {}); } catch (_) {}
+      }
+      audioCtx = null;
+      masterGain = null;
+      masterAnalyser = null;
+      recordWorkletLoaded = false;
+    }
+
     function ensureAudioCtx() {
+      if (audioCtx && audioCtx.state === 'closed') {
+        resetAudioCtxInstance();
+      }
       if (!audioCtx) {
         const AC = window.AudioContext || window.webkitAudioContext;
         audioCtx = new AC();
+        recordWorkletLoaded = false;
         masterGain = audioCtx.createGain();
         masterGain.gain.value = 1;
         masterAnalyser = audioCtx.createAnalyser();
@@ -829,18 +930,48 @@
         masterAnalyser.smoothingTimeConstant = 0.8;
         masterGain.connect(masterAnalyser);
         masterAnalyser.connect(audioCtx.destination);
+        audioCtx.onstatechange = () => {
+          if (!audioCtx) return;
+          if (audioCtx.state === 'closed') {
+            resetAudioCtxInstance();
+          } else if (audioCtx.state === 'interrupted') {
+            if (S.playing) stopPlayback(false);
+            if (S.liveMonitoring) stopLiveMonitor();
+          }
+        };
       }
-      if (audioCtx.state === 'suspended') {
+      if (audioCtx.state === 'suspended' || audioCtx.state === 'interrupted') {
         audioCtx.resume().catch(() => {});
       }
       return audioCtx;
+    }
+
+    async function ensureAudioRunning() {
+      let ctx = ensureAudioCtx();
+      if (ctx.state === 'running') return ctx;
+      try {
+        await Promise.race([
+          ctx.resume(),
+          new Promise((_, rej) => setTimeout(() => rej(new Error('audio-resume-timeout')), 1200))
+        ]);
+      } catch (_) {
+        // Recover from wedged iOS/mobile AudioContext after app switch by rebuilding once
+        if (!S.recording && !S.liveMonitoring) {
+          resetAudioCtxInstance();
+          ctx = ensureAudioCtx();
+          try { await ctx.resume(); } catch (_) {}
+        }
+      }
+      return ctx;
     }
 
     let audioIdleTimer = 0;
     function markAudioActive() {
       clearTimeout(audioIdleTimer);
       audioIdleTimer = 0;
-      if (audioCtx && audioCtx.state === 'suspended') {
+      if (audioCtx && audioCtx.state === 'closed') {
+        resetAudioCtxInstance();
+      } else if (audioCtx && (audioCtx.state === 'suspended' || audioCtx.state === 'interrupted')) {
         audioCtx.resume().catch(() => {});
       }
     }
@@ -942,6 +1073,7 @@
       : null;
     if (!fxApi) throw new Error('VoxFx engine failed to load');
     const cloneBuffer = fxApi.cloneBuffer;
+    const removeDcOffset = fxApi.removeDcOffset;
     const concatBuffersWithCrossfade = fxApi.concatBuffersWithCrossfade;
     const toMonoBuffer = fxApi.toMonoBuffer;
     const applyBufferGain = fxApi.applyBufferGain;
@@ -952,6 +1084,12 @@
     const applyNoiseGate = fxApi.applyNoiseGate;
     const applyHumNotch = fxApi.applyHumNotch;
     const applyDeEsser = fxApi.applyDeEsser;
+    const estimateNoiseFloorDb = fxApi.estimateNoiseFloorDb;
+    const applySpectralDenoiser = fxApi.applySpectralDenoiser;
+    const applyVocalClarity = fxApi.applyVocalClarity;
+    const estimateSpeakerPitch = fxApi.estimateSpeakerPitch;
+    const resolveGenderTransform = fxApi.resolveGenderTransform;
+    const applyBreathinessLayer = fxApi.applyBreathinessLayer;
     const applyFadesAndCrush = fxApi.applyFadesAndCrush;
     const pitchShiftKeepLength = fxApi.pitchShiftKeepLength;
     const pitchShiftPhaseVocoder = fxApi.pitchShiftPhaseVocoder;
@@ -1002,7 +1140,12 @@
           recMode: 'standalone',
           recentPresetIds: [],
           presetSearch: '',
-          presetCatOpen: Object.fromEntries(PRESET_CATS.map((c) => [c, true]))
+          presetCatOpen: Object.fromEntries(PRESET_CATS.map((c) => [c, true])),
+          micDeviceId: 'default',
+          captureMode: 'studio',
+          speakerProfile: 'auto',
+          lufsTarget: '-16',
+          xyAxisMode: 'pitch-formant'
         },
         fx: defaultFx(),
         // dual-chain of built-in preset ids (click order)
@@ -1058,6 +1201,11 @@
         ui.micLevel = clampNum(ui.micLevel, 1, 12, defaultMicLevel());
         ui.inputGain = clampNum(ui.inputGain, 0.5, 9, defaultInputGain());
         ui.ecoMode = ['auto', 'on', 'off'].includes(ui.ecoMode) ? ui.ecoMode : 'auto';
+        ui.micDeviceId = typeof ui.micDeviceId === 'string' && ui.micDeviceId ? ui.micDeviceId : 'default';
+        ui.captureMode = ui.captureMode === 'clean' ? 'clean' : 'studio';
+        ui.speakerProfile = ['auto', 'male', 'neutral', 'female'].includes(ui.speakerProfile) ? ui.speakerProfile : 'auto';
+        ui.lufsTarget = ['off', '-14', '-16', '-23'].includes(String(ui.lufsTarget)) ? String(ui.lufsTarget) : '-16';
+        ui.xyAxisMode = ['pitch-formant', 'gender-clarity', 'space-grit', 'robot-mod', 'vocal-polish'].includes(ui.xyAxisMode) ? ui.xyAxisMode : 'pitch-formant';
         ui.presetCatOpen = sanitizeCatOpen(ui.presetCatOpen);
         const customs = Array.isArray(data.customSettings)
           ? data.customSettings.slice(0, MAX_CUSTOMS).map((c) => ({
@@ -1119,7 +1267,12 @@
           presetSearch: (S.ui && S.ui.presetSearch) || '',
           presetCatOpen: { ...S.presetCatOpen },
           workspaceTab: (S.ui && S.ui.workspaceTab) || 'presets',
-          presetCatFilter: (S.ui && S.ui.presetCatFilter) || 'all'
+          presetCatFilter: (S.ui && S.ui.presetCatFilter) || 'all',
+          micDeviceId: S.micDeviceId || 'default',
+          captureMode: S.captureMode || 'studio',
+          speakerProfile: S.speakerProfile || 'auto',
+          lufsTarget: S.lufsTarget || '-16',
+          xyAxisMode: S.xyAxisMode || 'pitch-formant'
         },
         fx: { ...S.fx },
         presetChain: [...S.presetChain],
@@ -1167,6 +1320,11 @@
       S.presetCatOpen = sanitizeCatOpen(p.ui.presetCatOpen);
       S.micLevel = clampNum(p.ui.micLevel, 1, 12, defaultMicLevel());
       S.inputGain = clampNum(p.ui.inputGain, 0.5, 9, defaultInputGain());
+      S.micDeviceId = typeof p.ui.micDeviceId === 'string' && p.ui.micDeviceId ? p.ui.micDeviceId : 'default';
+      S.captureMode = p.ui.captureMode === 'clean' ? 'clean' : 'studio';
+      S.speakerProfile = ['auto', 'male', 'neutral', 'female'].includes(p.ui.speakerProfile) ? p.ui.speakerProfile : 'auto';
+      S.lufsTarget = ['off', '-14', '-16', '-23'].includes(String(p.ui.lufsTarget)) ? String(p.ui.lufsTarget) : '-16';
+      S.xyAxisMode = ['pitch-formant', 'gender-clarity', 'space-grit', 'robot-mod', 'vocal-polish'].includes(p.ui.xyAxisMode) ? p.ui.xyAxisMode : 'pitch-formant';
       S.ui = S.ui || {};
       S.ui.ecoMode = ['auto', 'on', 'off'].includes(p.ui.ecoMode) ? p.ui.ecoMode : 'auto';
       S.ui.fxSourceMode = p.ui.fxSourceMode === 'github' ? 'github' : 'local';
@@ -1177,6 +1335,11 @@
       S.ui.presetCatOpen = S.presetCatOpen;
       S.ui.workspaceTab = (p.ui && p.ui.workspaceTab) || 'presets';
       S.ui.presetCatFilter = (p.ui && p.ui.presetCatFilter) || 'all';
+      S.ui.micDeviceId = S.micDeviceId;
+      S.ui.captureMode = S.captureMode;
+      S.ui.speakerProfile = S.speakerProfile;
+      S.ui.lufsTarget = S.lufsTarget;
+      S.ui.xyAxisMode = S.xyAxisMode;
       const m = (p.ui && p.ui.recMode) || S.recMode || 'standalone';
       S.recMode = m === 'append' ? 'append' : 'standalone';
       S.ui.recMode = S.recMode;
@@ -1197,6 +1360,10 @@
         if (S.recMode === 'append') els.recModeAppend.checked = true;
         else els.recModeStandalone.checked = true;
       }
+      if (els.lufsTargetSelect) els.lufsTargetSelect.value = S.lufsTarget;
+      if (els.xyAxisMode) els.xyAxisMode.value = S.xyAxisMode;
+      if (els.speakerProfileSelect) els.speakerProfileSelect.value = S.speakerProfile;
+      syncCaptureModeUI();
       syncGainSlidersUI();
       updateSkipLabels();
       updateExportButtons();
@@ -1618,7 +1785,7 @@
       for (const [k, v] of Object.entries(partial || {})) {
         if (!(k in d)) continue;
         if (typeof d[k] === 'boolean') {
-          out[k] = !!(out[k] || v);
+          if (v !== d[k]) out[k] = !!v;
           continue;
         }
         if (typeof d[k] === 'string') {
@@ -1627,6 +1794,10 @@
         }
         if (k === 'pitchSemi' || k === 'pitchCents' || k === 'formant' || k === 'bass' || k === 'mid' || k === 'treble') {
           out[k] = (out[k] || 0) + v;
+          continue;
+        }
+        if (k === 'genderShift') {
+          out[k] = clampNum((out[k] || 0) + v, -1, 1, 0);
           continue;
         }
         if (k === 'speed' || k === 'gain') {
@@ -1638,7 +1809,8 @@
           k === 'bpMix' || k === 'distortion' || k === 'noiseMix' || k === 'reverbMix' ||
           k === 'delayMix' || k === 'chorus' || k === 'flanger' || k === 'tremolo' ||
           k === 'vibrato' || k === 'sampleRateCrush' || k === 'bitcrush' || k === 'fadeIn' || k === 'fadeOut' ||
-          k === 'harmonyMix' || k === 'vocoderMix' || k === 'deEssAmount' || k === 'ambienceMix' || k === 'ambienceDuck'
+          k === 'harmonyMix' || k === 'vocoderMix' || k === 'deEssAmount' || k === 'ambienceMix' || k === 'ambienceDuck' ||
+          k === 'denoiseAmount' || k === 'vocalClarity' || k === 'breathiness'
         ) {
           out[k] = (out[k] || 0) + v * (1 - Math.min(1, Math.max(0, out[k] || 0)));
           continue;
@@ -1647,7 +1819,7 @@
           out[k] = Math.min(out[k], v);
           continue;
         }
-        if (k === 'highpass' || k === 'gateThreshold') {
+        if (k === 'highpass' || k === 'gateThreshold' || k === 'sibilanceProtect') {
           out[k] = Math.max(out[k], v);
           continue;
         }
@@ -1933,8 +2105,10 @@
        Buffer helpers (incl. iPad / quiet-mic normalize)
        ========================================================= */
     const OFFLINE_DSP_KEYS = [
-      'pitchSemi', 'pitchCents', 'pitchMode', 'reverse',
+      'pitchSemi', 'pitchCents', 'pitchMode', 'formant', 'preserveFormants', 'sibilanceProtect',
+      'genderShift', 'genderTarget', 'breathiness', 'reverse',
       'harmonyPreset', 'harmonyMix', 'vocoderMix', 'vocoderCarrier', 'vocoderBands',
+      'denoiseAmount', 'vocalClarity',
       'gateThreshold', 'gateRelease', 'deEssAmount', 'deEssFreq', 'humNotch',
       'fadeIn', 'fadeOut', 'bitcrush', 'sampleRateCrush', 'speed',
       'ambiencePreset', 'ambienceMix', 'ambienceDuck', 'ambienceTone'
@@ -1942,11 +2116,136 @@
 
     function getOfflineDspFingerprint(fx) {
       if (!fx) return '';
-      return OFFLINE_DSP_KEYS.map((k) => k + ':' + fx[k]).join('|');
+      const base = OFFLINE_DSP_KEYS.map((k) => k + ':' + fx[k]).join('|');
+      const sp = S.speakerProfile || 'auto';
+      const f0 = Math.round(S.detectedF0Hz || 0);
+      return base + '|sp:' + sp + '|f0:' + f0;
     }
 
     let lastBakedFingerprint = '';
     let activePlayChain = null;
+
+    function needsOfflineDspBake(fx, gInfo) {
+      if (!fx) return false;
+      if ((fx.humNotch || 0) > 0) return true;
+      if ((fx.denoiseAmount || 0) > 0.01) return true;
+      if ((fx.gateThreshold || -100) > -95) return true;
+      if ((fx.deEssAmount || 0) > 0.01) return true;
+      if ((fx.vocalClarity || 0) > 0.01) return true;
+      if (fx.reverse) return true;
+      const totalPitch = (fx.pitchSemi || 0) + (gInfo ? gInfo.pitchSemiDelta : 0);
+      const totalFormant = (fx.formant || 0) + (gInfo ? gInfo.formantSemiDelta : 0);
+      if (Math.abs(totalPitch) > 1e-4 || Math.abs(fx.pitchCents || 0) > 1e-4 || Math.abs(totalFormant) > 1e-4) return true;
+      if (gInfo && gInfo.breathiness > 0.01) return true;
+      if ((fx.harmonyMix || 0) > 0.01 && fx.harmonyPreset && fx.harmonyPreset !== 'none') return true;
+      if ((fx.vocoderMix || 0) > 0.01) return true;
+      if ((fx.fadeIn || 0) > 0.001 || (fx.fadeOut || 0) > 0.001 || (fx.bitcrush || 0) > 0.001 || (fx.sampleRateCrush || 0) > 0.001) return true;
+      if ((fx.ambienceMix || 0) > 0.001 && fx.ambiencePreset && fx.ambiencePreset !== 'none') return true;
+      return false;
+    }
+
+    function runOfflineDspChainSync(sourceBuf, fx) {
+      let b = sourceBuf;
+      if ((fx.humNotch || 0) > 0) b = applyHumNotch(b, fx.humNotch);
+      if ((fx.denoiseAmount || 0) > 0.01 && typeof applySpectralDenoiser === 'function') {
+        b = applySpectralDenoiser(b, { amount: fx.denoiseAmount });
+      }
+      if ((fx.gateThreshold || -100) > -95) {
+        b = applyNoiseGate(b, { thresholdDb: fx.gateThreshold, releaseSec: fx.gateRelease });
+      }
+      if ((fx.deEssAmount || 0) > 0.01) {
+        b = applyDeEsser(b, { amount: fx.deEssAmount, freq: fx.deEssFreq || 6500 });
+      }
+      if ((fx.vocalClarity || 0) > 0.01 && typeof applyVocalClarity === 'function') {
+        b = applyVocalClarity(b, { amount: fx.vocalClarity });
+      }
+      if (fx.reverse) b = reverseBuffer(b);
+
+      const gInfo = typeof resolveGenderTransform === 'function'
+        ? resolveGenderTransform(fx, { speakerProfile: S.speakerProfile, detectedF0Hz: S.detectedF0Hz })
+        : { pitchSemiDelta: 0, formantSemiDelta: 0, breathiness: fx.breathiness || 0, sourceF0: S.detectedF0Hz || 150 };
+      const totalPitchSemi = Math.max(-18, Math.min(18, (fx.pitchSemi || 0) + (gInfo.pitchSemiDelta || 0)));
+      const totalFormantSemi = Math.max(-14, Math.min(14, (fx.formant || 0) + (gInfo.formantSemiDelta || 0)));
+      const cents = fx.pitchCents || 0;
+      if (Math.abs(totalPitchSemi) > 1e-4 || Math.abs(cents) > 1e-4 || Math.abs(totalFormantSemi) > 1e-4) {
+        b = pitchShiftKeepLength(b, totalPitchSemi, {
+          mode: fx.pitchMode || 'natural',
+          cents,
+          formantSemi: totalFormantSemi,
+          preserveFormants: fx.preserveFormants !== false,
+          sibilanceProtect: fx.sibilanceProtect != null ? fx.sibilanceProtect : 0.72,
+          speakerF0: gInfo.sourceF0 || S.detectedF0Hz || 150,
+          eco: !!S.ecoActive
+        });
+      }
+      if (gInfo.breathiness > 0.01 && typeof applyBreathinessLayer === 'function') {
+        b = applyBreathinessLayer(b, gInfo.breathiness);
+      }
+      if ((fx.harmonyMix || 0) > 0.01 && fx.harmonyPreset && fx.harmonyPreset !== 'none') {
+        b = applyHarmonizer(b, fx);
+      }
+      if ((fx.vocoderMix || 0) > 0.01) {
+        b = applyVocoder(b, fx);
+      }
+      if ((fx.fadeIn || 0) > 0.001 || (fx.fadeOut || 0) > 0.001 || (fx.bitcrush || 0) > 0.001 || (fx.sampleRateCrush || 0) > 0.001) {
+        b = applyFadesAndCrush(b, fx);
+      }
+      return b;
+    }
+
+    let dspWorkerTimeout = null;
+
+    function clearDspWorkerWatchdog() {
+      if (dspWorkerTimeout) {
+        clearTimeout(dspWorkerTimeout);
+        dspWorkerTimeout = null;
+      }
+    }
+
+    function ensureDspWorker() {
+      if (dspWorker) return dspWorker;
+      if (typeof Worker === 'undefined') return null;
+      try {
+        dspWorker = new Worker('./js/dsp-worker.js');
+        dspWorker.onmessage = (e) => {
+          const msg = e.data || {};
+          if (msg.jobId !== previewJobId) return;
+          clearDspWorkerWatchdog();
+          if (els.bakeOverlay && !S.baking) els.bakeOverlay.classList.remove('show');
+          if (msg.type === 'bakeError') {
+            rebuildPreviewSync();
+            return;
+          }
+          if (msg.type === 'bakeResult' && msg.channelData && S.buffer) {
+            try {
+              const ctx = ensureAudioCtx();
+              const numCh = msg.rightChannelData ? 2 : 1;
+              const out = ctx.createBuffer(numCh, msg.channelData.length, msg.sampleRate || S.buffer.sampleRate);
+              out.getChannelData(0).set(msg.channelData);
+              if (numCh > 1 && msg.rightChannelData) {
+                out.getChannelData(1).set(msg.rightChannelData);
+              }
+              S.previewBuf = out;
+              updateLufsReadout(out);
+              if (S.playing && !S.comparingDry) startPlayback();
+            } catch (_) {
+              rebuildPreviewSync();
+            }
+          }
+        };
+        dspWorker.onerror = () => {
+          clearDspWorkerWatchdog();
+          try { if (dspWorker) dspWorker.terminate(); } catch (_) {}
+          dspWorker = null;
+          if (els.bakeOverlay && !S.baking) els.bakeOverlay.classList.remove('show');
+          rebuildPreviewSync();
+        };
+        return dspWorker;
+      } catch (_) {
+        dspWorker = null;
+        return null;
+      }
+    }
 
     function invalidatePreview() {
       S.previewBuf = null;
@@ -1954,7 +2253,9 @@
       S.previewTimer = setTimeout(rebuildPreview, 70);
     }
 
-    function rebuildPreview() {
+    function rebuildPreviewSync() {
+      clearDspWorkerWatchdog();
+      if (els.bakeOverlay && !S.baking) els.bakeOverlay.classList.remove('show');
       if (!S.buffer) {
         S.previewBuf = null;
         lastBakedFingerprint = '';
@@ -1962,40 +2263,75 @@
         return;
       }
       lastBakedFingerprint = getOfflineDspFingerprint(S.fx);
-      let b = S.buffer;
-      // Pre-cleanup strip
-      if ((S.fx.humNotch || 0) > 0) b = applyHumNotch(b, S.fx.humNotch);
-      if ((S.fx.gateThreshold || -100) > -95) {
-        b = applyNoiseGate(b, { thresholdDb: S.fx.gateThreshold, releaseSec: S.fx.gateRelease });
-      }
-      if ((S.fx.deEssAmount || 0) > 0.01) {
-        b = applyDeEsser(b, { amount: S.fx.deEssAmount, freq: S.fx.deEssFreq || 6500 });
-      }
-
-      if (S.fx.reverse) b = reverseBuffer(b);
-
-      const semi = S.fx.pitchSemi || 0;
-      const cents = S.fx.pitchCents || 0;
-      if (Math.abs(semi) > 1e-4 || Math.abs(cents) > 1e-4) {
-        b = pitchShiftKeepLength(b, semi, { mode: S.fx.pitchMode || 'hq', cents });
-      }
-
-      if ((S.fx.harmonyMix || 0) > 0.01 && S.fx.harmonyPreset && S.fx.harmonyPreset !== 'none') {
-        b = applyHarmonizer(b, S.fx);
-      }
-      if ((S.fx.vocoderMix || 0) > 0.01) {
-        b = applyVocoder(b, S.fx);
-      }
-
-      if ((S.fx.fadeIn || 0) > 0.001 || (S.fx.fadeOut || 0) > 0.001 || (S.fx.bitcrush || 0) > 0.001 || (S.fx.sampleRateCrush || 0) > 0.001) {
-        b = applyFadesAndCrush(b, S.fx);
-      }
+      let b = runOfflineDspChainSync(S.buffer, S.fx);
       if ((S.fx.ambienceMix || 0) > 0.001 && S.fx.ambiencePreset && S.fx.ambiencePreset !== 'none') {
         b = applyAmbienceSoundscape(b, S.fx);
       }
       S.previewBuf = b;
       updateLufsReadout(b);
       if (S.playing && !S.comparingDry) startPlayback();
+    }
+
+    function rebuildPreview() {
+      clearDspWorkerWatchdog();
+      if (!S.buffer) {
+        if (els.bakeOverlay && !S.baking) els.bakeOverlay.classList.remove('show');
+        S.previewBuf = null;
+        lastBakedFingerprint = '';
+        updateLufsReadout(null);
+        return;
+      }
+      lastBakedFingerprint = getOfflineDspFingerprint(S.fx);
+      const gInfo = typeof resolveGenderTransform === 'function'
+        ? resolveGenderTransform(S.fx, { speakerProfile: S.speakerProfile, detectedF0Hz: S.detectedF0Hz })
+        : null;
+
+      // Fast path when no offline DSP stage is active
+      if (!needsOfflineDspBake(S.fx, gInfo)) {
+        previewJobId++;
+        if (els.bakeOverlay && !S.baking) els.bakeOverlay.classList.remove('show');
+        S.previewBuf = S.buffer;
+        updateLufsReadout(S.buffer);
+        if (S.playing && !S.comparingDry) startPlayback();
+        return;
+      }
+
+      const worker = ensureDspWorker();
+      if (!worker) {
+        rebuildPreviewSync();
+        return;
+      }
+
+      const jobId = ++previewJobId;
+      const src = S.buffer.getChannelData(0);
+      const copy = new Float32Array(src.length);
+      copy.set(src);
+      if (els.bakeOverlay && S.buffer.duration > 3.5) {
+        els.bakeOverlay.classList.add('show');
+      }
+      dspWorkerTimeout = setTimeout(() => {
+        if (jobId !== previewJobId) return;
+        try { if (dspWorker) dspWorker.terminate(); } catch (_) {}
+        dspWorker = null;
+        if (els.bakeOverlay && !S.baking) els.bakeOverlay.classList.remove('show');
+        rebuildPreviewSync();
+      }, 20000);
+      try {
+        worker.postMessage({
+          type: 'bakePreview',
+          jobId,
+          channelData: copy,
+          sampleRate: S.buffer.sampleRate,
+          fx: { ...S.fx },
+          eco: !!S.ecoActive,
+          speakerProfile: S.speakerProfile || 'auto',
+          detectedF0Hz: S.detectedF0Hz || 0
+        }, [copy.buffer]);
+      } catch (_) {
+        clearDspWorkerWatchdog();
+        if (els.bakeOverlay && !S.baking) els.bakeOverlay.classList.remove('show');
+        rebuildPreviewSync();
+      }
     }
 
     function matchLoudness() {
@@ -2033,7 +2369,10 @@
     /* =========================================================
        Playback
        ========================================================= */
+    let playGen = 0;
+
     function stopPlayback(resetHead = false, keepAudition = false) {
+      playGen++;
       if (playSource) {
         try { playSource.onended = null; playSource.stop(); } catch (_) {}
         try { playSource.disconnect(); } catch (_) {}
@@ -2115,14 +2454,37 @@
       markAudioActive();
       const ctx = ensureAudioCtx();
       stopPlayback(false, true);
+      const myGen = ++playGen;
 
+      if (ctx.state !== 'running') {
+        ensureAudioRunning().then((liveCtx) => {
+          if (myGen !== playGen || !S.buffer || S.baking) return;
+          startPlaybackWithCtx(liveCtx, myGen);
+        }).catch(() => {
+          if (myGen !== playGen) return;
+          S.playing = false;
+          updatePlayButton();
+          toast('Tap Play again to resume audio.', 'error');
+        });
+        return;
+      }
+      startPlaybackWithCtx(ctx, myGen);
+    }
+
+    function startPlaybackWithCtx(ctx, myGen) {
+      if (!S.buffer || S.baking || myGen !== playGen) return;
       const dry = S.comparingDry;
       let buf = dry ? S.buffer : (S.previewBuf || S.buffer);
       if (dry && S.fx.reverse) {
         /* dry is unprocessed working buffer */
       }
 
-      const chain = buildFxChain(ctx, dry ? defaultFx() : S.fx, { inputGain: dry ? 1 : S.inputGain, preBaked: !dry });
+      const chain = buildFxChain(ctx, dry ? defaultFx() : S.fx, {
+        inputGain: dry ? 1 : S.inputGain,
+        preBaked: !dry,
+        speakerProfile: S.speakerProfile || 'auto',
+        detectedF0Hz: S.detectedF0Hz || 0
+      });
       chain.output.connect(masterGain);
       activePlayChain = dry ? null : chain;
 
@@ -2173,7 +2535,7 @@
       updatePlayButton();
 
       src.onended = () => {
-        if (!S.playing) return;
+        if (!S.playing || playSource !== src) return;
         if (S.selectionAudition) {
           if (S.selectionAudition.loop || S.loop) {
             S.playhead = S.selectionAudition.start;
@@ -3033,6 +3395,14 @@
         minX: -12, maxX: 12,
         minY: -12, maxY: 12
       },
+      'gender-clarity': {
+        nameX: 'Gender (-Masc to +Fem)',
+        nameY: 'Speech Clarity (0 to 100%)',
+        paramX: 'genderShift',
+        paramY: 'vocalClarity',
+        minX: -1, maxX: 1,
+        minY: 0, maxY: 1
+      },
       'space-grit': {
         nameX: 'Distortion (0 to 0.8)',
         nameY: 'Reverb Mix (0 to 0.8)',
@@ -3158,17 +3528,18 @@
         return;
       }
       try {
-        ensureAudioCtx();
-        await audioCtx.resume();
+        await ensureAudioRunning();
 
-        const stream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            echoCancellation: false,
-            noiseSuppression: false,
-            autoGainControl: false
-          }
-        });
+        const stream = await navigator.mediaDevices.getUserMedia(buildMicConstraints());
         S.liveMonitorStream = stream;
+        stream.getAudioTracks().forEach((track) => {
+          track.onended = () => {
+            if (S.liveMonitoring) {
+              stopLiveMonitor();
+              toast('Live monitor stopped because microphone input disconnected.');
+            }
+          };
+        });
 
         const srcNode = audioCtx.createMediaStreamSource(stream);
         S.liveMonitorSource = srcNode;
@@ -3178,7 +3549,11 @@
         const monitorGain = audioCtx.createGain();
         monitorGain.gain.value = 1;
 
-        const chain = buildFxChain(audioCtx, S.fx, { live: true });
+        const chain = buildFxChain(audioCtx, S.fx, {
+          live: true,
+          speakerProfile: S.speakerProfile || 'auto',
+          detectedF0Hz: S.detectedF0Hz || 0
+        });
         S.liveMonitorChain = chain;
 
         srcNode.connect(chain.input);
@@ -3275,13 +3650,28 @@
 
     async function autoCalibrateGate() {
       if (S.recording || S.baking) return;
+      if (S.buffer && typeof estimateNoiseFloorDb === 'function') {
+        const floorInfo = estimateNoiseFloorDb(S.buffer);
+        const floorDb = typeof floorInfo === 'number' ? floorInfo : Number(floorInfo && floorInfo.noiseFloorDb);
+        const safeFloor = isFinite(floorDb) ? floorDb : -60;
+        const targetGate = Math.max(-92, Math.min(-24, Math.round(safeFloor + 5)));
+        pushHistory();
+        S.fx.gateThreshold = targetGate;
+        syncVocalCleanupUI();
+        const labGate = document.getElementById('fx_gateThreshold');
+        const labValGate = document.querySelector('[data-val="gateThreshold"]');
+        if (labGate) labGate.value = String(targetGate);
+        if (labValGate) labValGate.textContent = targetGate + ' dB';
+        schedulePersist();
+        invalidatePreview();
+        toast('Noise gate calibrated to ' + targetGate + ' dB from clip (Floor: ' + safeFloor.toFixed(1) + ' dBFS)', 'ok');
+        return;
+      }
       toast('Sampling background noise floor for 1 second... please stay quiet', 'ok');
       try {
         ensureAudioCtx();
         await audioCtx.resume();
-        const stream = await navigator.mediaDevices.getUserMedia({
-          audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
-        });
+        const stream = await navigator.mediaDevices.getUserMedia(buildMicConstraints(true));
         const src = audioCtx.createMediaStreamSource(stream);
         const analyser = audioCtx.createAnalyser();
         analyser.fftSize = 512;
@@ -3317,10 +3707,7 @@
 
         pushHistory();
         S.fx.gateThreshold = targetGate;
-        if (els.gateThreshold) {
-          els.gateThreshold.value = String(targetGate);
-          els.gateThresholdVal.textContent = targetGate + ' dB';
-        }
+        syncVocalCleanupUI();
         const labGate = document.getElementById('fx_gateThreshold');
         const labValGate = document.querySelector('[data-val="gateThreshold"]');
         if (labGate) labGate.value = String(targetGate);
@@ -3332,6 +3719,70 @@
       } catch (e) {
         toast('Microphone access needed to calibrate noise gate.', 'error');
       }
+    }
+
+    async function autoLearnNoiseFloor() {
+      if (S.recording || S.baking) return;
+      let floorDb = -60;
+      let sourceLabel = 'clip';
+      let suggestedDenoise = null;
+      if (S.buffer && typeof estimateNoiseFloorDb === 'function') {
+        const floorInfo = estimateNoiseFloorDb(S.buffer);
+        if (typeof floorInfo === 'number') {
+          floorDb = floorInfo;
+        } else if (floorInfo && isFinite(floorInfo.noiseFloorDb)) {
+          floorDb = floorInfo.noiseFloorDb;
+          if (isFinite(floorInfo.recommendedDenoise) && floorInfo.recommendedDenoise > 0) {
+            suggestedDenoise = floorInfo.recommendedDenoise;
+          }
+        }
+      } else {
+        sourceLabel = 'room mic';
+        toast('Listening to room noise floor for 0.8s… stay quiet', 'ok');
+        try {
+          ensureAudioCtx();
+          await audioCtx.resume();
+          const stream = await navigator.mediaDevices.getUserMedia(buildMicConstraints(true));
+          const src = audioCtx.createMediaStreamSource(stream);
+          const analyser = audioCtx.createAnalyser();
+          analyser.fftSize = 512;
+          src.connect(analyser);
+          const data = new Float32Array(analyser.fftSize);
+          let sumSq = 0;
+          let cnt = 0;
+          const t0 = Date.now();
+          await new Promise((resolve) => {
+            const step = () => {
+              analyser.getFloatTimeDomainData(data);
+              for (let i = 0; i < data.length; i++) { sumSq += data[i] * data[i]; cnt++; }
+              if (Date.now() - t0 < 800) requestAnimationFrame(step);
+              else resolve();
+            };
+            step();
+          });
+          src.disconnect();
+          stream.getTracks().forEach((t) => t.stop());
+          const rms = Math.sqrt(sumSq / Math.max(1, cnt));
+          floorDb = rms > 1e-6 ? 20 * Math.log10(rms) : -85;
+        } catch (_) {
+          toast('Record/upload audio or allow mic access to learn noise floor.', 'error');
+          return;
+        }
+      }
+      // Map noise floor (-70..-25 dBFS) to sensible spectral denoiser strength (0.20..0.78)
+      const recommended = suggestedDenoise != null
+        ? clampNum(suggestedDenoise, 0.2, 0.78, 0.35)
+        : clampNum(Math.round(((floorDb + 72) / 48) * 55 + 20) / 100, 0.2, 0.78, 0.35);
+      pushHistory();
+      S.fx.denoiseAmount = recommended;
+      syncVocalCleanupUI();
+      const labDen = document.getElementById('fx_denoiseAmount');
+      const labValDen = document.querySelector('[data-val="denoiseAmount"]');
+      if (labDen) labDen.value = String(recommended);
+      if (labValDen) labValDen.textContent = formatFxVal('denoiseAmount', recommended, '');
+      schedulePersist();
+      invalidatePreview();
+      toast('Learned ' + sourceLabel + ' floor (' + floorDb.toFixed(1) + ' dBFS) · Denoiser set to ' + Math.round(recommended * 100) + '%', 'ok');
     }
 
     /* =========================================================
@@ -3455,6 +3906,29 @@
       els.frameBtns.classList.remove('show');
     }
 
+    function updateSourceMetaText() {
+      if (!els.sourceMeta) return;
+      if (!S.buffer) {
+        els.sourceMeta.textContent = '';
+        return;
+      }
+      const parts = [S.sourceName || 'Audio'];
+      const khz = (S.buffer.sampleRate / 1000).toFixed(S.buffer.sampleRate % 1000 === 0 ? 0 : 1) + ' kHz';
+      if (S.captureStats && S.captureStats.format) {
+        parts.push(khz + ' · ' + S.captureStats.format);
+        if (isFinite(S.captureStats.peakDb)) {
+          parts.push('Peak ' + S.captureStats.peakDb.toFixed(1) + ' dBFS' + (S.captureStats.clipped ? ' (CLIP)' : ''));
+        }
+      } else {
+        parts.push((S.buffer.numberOfChannels > 1 ? 'stereo' : 'mono') + ' · ' + khz);
+      }
+      parts.push(fmtTime(S.buffer.duration, false));
+      if (S.detectedF0Hz > 0) {
+        parts.push('Voice ~' + Math.round(S.detectedF0Hz) + ' Hz');
+      }
+      els.sourceMeta.textContent = parts.join(' · ');
+    }
+
     function setBuffer(buf, meta = {}) {
       stopPlayback(true);
       setDry(false, false);
@@ -3468,6 +3942,20 @@
       S.playhead = 0;
       S.selection = { active: false, start: 0, end: 0 };
       S.sourceName = meta.name || S.sourceName || 'Audio';
+      S.captureStats = meta.captureStats || null;
+      if (buf && typeof estimateSpeakerPitch === 'function') {
+        try {
+          const pitchInfo = estimateSpeakerPitch(buf);
+          S.detectedF0Hz = pitchInfo && pitchInfo.confidence > 0.25 ? pitchInfo.f0Hz : 0;
+          S.detectedRegister = pitchInfo ? pitchInfo.register : 'unknown';
+        } catch (_) {
+          S.detectedF0Hz = 0;
+          S.detectedRegister = 'unknown';
+        }
+      } else {
+        S.detectedF0Hz = 0;
+        S.detectedRegister = 'unknown';
+      }
       clearHistory();
       if (meta.videoFile) {
         revokeVideo();
@@ -3495,7 +3983,8 @@
         revokeVideo();
       }
       els.waveEmpty.classList.add('hidden');
-      els.sourceMeta.textContent = S.sourceName + ' · mono · ' + fmtTime(buf.duration, false) + ' · ' + buf.sampleRate + ' Hz';
+      updateSourceMetaText();
+      syncGenderUI();
       if (els.zoomChip) els.zoomChip.textContent = '1×';
       updateTransportEnabled();
       updateTimeChip();
@@ -3613,27 +4102,116 @@
       tick();
     }
 
+    /* =========================================================
+       Studio Microphone Controls, Lossless PCM Capture & Clip Meter
+       ========================================================= */
+    function buildMicConstraints(forceRaw = false) {
+      const clean = !forceRaw && S.captureMode === 'clean';
+      const audio = {
+        echoCancellation: clean,
+        noiseSuppression: clean,
+        autoGainControl: false,
+        channelCount: { ideal: 1 },
+        sampleRate: { ideal: 48000 }
+      };
+      if (S.micDeviceId && S.micDeviceId !== 'default') {
+        audio.deviceId = { ideal: S.micDeviceId };
+      }
+      return { audio, video: false };
+    }
+
+    function syncCaptureModeUI() {
+      const isClean = S.captureMode === 'clean';
+      if (els.btnCaptureStudio) {
+        els.btnCaptureStudio.classList.toggle('active', !isClean);
+        els.btnCaptureStudio.setAttribute('aria-pressed', String(!isClean));
+      }
+      if (els.btnCaptureClean) {
+        els.btnCaptureClean.classList.toggle('active', isClean);
+        els.btnCaptureClean.setAttribute('aria-pressed', String(isClean));
+      }
+      if (els.captureModeHint) {
+        els.captureModeHint.textContent = isClean
+          ? 'Clean Voice: browser echo cancellation & noise suppression on (AGC off) for untreated rooms.'
+          : 'Studio Raw: lossless 32-bit float PCM with browser AGC & noise suppression off.';
+      }
+    }
+
+    function setCaptureMode(mode, shouldPersist = true) {
+      S.captureMode = mode === 'clean' ? 'clean' : 'studio';
+      S.ui = S.ui || {};
+      S.ui.captureMode = S.captureMode;
+      syncCaptureModeUI();
+      if (shouldPersist) schedulePersist();
+    }
+
+    async function refreshMicDevices(notify = false) {
+      if (!els.micDeviceSelect || !navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return;
+      try {
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        const mics = devices.filter((d) => d.kind === 'audioinput');
+        const prev = S.micDeviceId || 'default';
+        els.micDeviceSelect.replaceChildren();
+        const defOpt = document.createElement('option');
+        defOpt.value = 'default';
+        defOpt.textContent = 'System Default Microphone';
+        els.micDeviceSelect.appendChild(defOpt);
+        let idx = 1;
+        let foundPrev = prev === 'default';
+        for (const d of mics) {
+          if (!d.deviceId || d.deviceId === 'default') continue;
+          const opt = document.createElement('option');
+          opt.value = d.deviceId;
+          opt.textContent = d.label || ('Microphone ' + idx);
+          idx++;
+          if (d.deviceId === prev) foundPrev = true;
+          els.micDeviceSelect.appendChild(opt);
+        }
+        if (foundPrev) {
+          els.micDeviceSelect.value = prev;
+        } else {
+          S.micDeviceId = 'default';
+          els.micDeviceSelect.value = 'default';
+        }
+        if (notify) toast('Found ' + Math.max(1, mics.length) + ' microphone input' + (mics.length === 1 ? '' : 's'));
+      } catch (_) {}
+    }
+
+    function resetClipBadge() {
+      S.clipLatched = false;
+      if (els.meterClipBadge) {
+        els.meterClipBadge.classList.remove('clipped');
+      }
+    }
+
+    function updateClipBadgeUI() {
+      if (els.meterClipBadge) {
+        els.meterClipBadge.classList.toggle('clipped', !!S.clipLatched);
+      }
+    }
+
     async function startRecording() {
       if (S.recording || S.baking || S.loading || !S.recordSupport) return;
       markAudioActive();
       try {
-        ensureAudioCtx();
-        // Important for iOS/iPad: resume AudioContext inside user gesture
-        await audioCtx.resume();
+        // Important for iOS/iPad: resume or recover AudioContext inside user gesture
+        await ensureAudioRunning();
 
-        mediaStream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            echoCancellation: false,
-            noiseSuppression: false,
-            autoGainControl: true,
-            // Prefer mono if allowed (not all browsers honor channelCount)
-            channelCount: { ideal: 1 }
-          },
-          video: false
-        });
-        if (audioCtx && audioCtx.state === 'suspended') {
-          await audioCtx.resume();
+        mediaStream = await navigator.mediaDevices.getUserMedia(buildMicConstraints(false));
+        if (audioCtx && audioCtx.state !== 'running') {
+          await ensureAudioRunning();
         }
+        // Gracefully save take if OS/tab-switch revokes mic track mid-recording
+        mediaStream.getAudioTracks().forEach((track) => {
+          track.onended = () => {
+            if (S.recording && !recordStopping) {
+              toast('Microphone interrupted — saving recorded audio…');
+              stopRecording();
+            }
+          };
+        });
+        // Populate real device labels now that mic permission is active
+        refreshMicDevices(false);
       } catch (err) {
         const name = err && err.name;
         if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
@@ -3647,75 +4225,138 @@
       }
 
       recordChunks = [];
+      recordPcmChunks = [];
+      recordPcmFrames = 0;
+      recordUsingWorklet = false;
       recordUsedLiveGain = false;
       recordGainNode = null;
+      recordWorkletNode = null;
+      recordSilentGain = null;
       recordDest = null;
+      recordLivePeak = 0;
+      recordLiveRms = 0;
+      recordMaxPeakSession = 0;
+      meterSmoothPeak = 0;
+      meterSmoothRms = 0;
+      resetClipBadge();
 
-      // Route mic → Gain (mic level) → Analyser + MediaStreamDestination → MediaRecorder
-      // so iPad quiet mics are boosted *into* the file, not only after the fact.
       const srcNode = audioCtx.createMediaStreamSource(mediaStream);
       recordGainNode = audioCtx.createGain();
       recordGainNode.gain.value = Math.max(1, S.micLevel || 1);
       recordAnalyser = audioCtx.createAnalyser();
       recordAnalyser.fftSize = 2048;
-      recordAnalyser.smoothingTimeConstant = 0.35;
+      recordAnalyser.smoothingTimeConstant = 0.25;
       srcNode.connect(recordGainNode);
       recordGainNode.connect(recordAnalyser);
 
-      // ScriptProcessorNode forces the audio engine to pull and process mic
-      // samples on every platform — iPad Safari, Android Chrome, iOS Safari.
-      // Safari's AnalyserNode doesn't get driven from MediaStreamSource alone;
-      // the ScriptProcessor callback gives us reliable peak data everywhere.
-      try {
-        recordScriptNode = audioCtx.createScriptProcessor(2048, 1, 1);
-        recordScriptNode.onaudioprocess = function(e) {
-          const input = e.inputBuffer.getChannelData(0);
-          let pk = 0;
-          for (let i = 0; i < input.length; i++) {
-            const a = Math.abs(input[i]);
-            if (a > pk) pk = a;
-          }
-          recordPeakFromScript = pk;
-          // Output buffer defaults to zeros — no speaker feedback
-        };
-        recordGainNode.connect(recordScriptNode);
-        recordScriptNode.connect(audioCtx.destination);
-      } catch (_) {}
-
-      let recordStream = mediaStream;
-      try {
-        recordDest = audioCtx.createMediaStreamDestination();
-        recordGainNode.connect(recordDest);
-        recordStream = recordDest.stream;
-        recordUsedLiveGain = true;
-      } catch (_) {
-        // Fallback: record raw mic; mic level applied post-stop
-        recordStream = mediaStream;
-        recordUsedLiveGain = false;
-      }
-
-      const mime = pickRecorderMime();
-      try {
-        mediaRecorder = mime
-          ? new MediaRecorder(recordStream, { mimeType: mime, audioBitsPerSecond: 192000 })
-          : new MediaRecorder(recordStream);
-      } catch (_) {
+      // Prefer lossless 32-bit float PCM capture via AudioWorklet
+      if (audioCtx.audioWorklet && typeof AudioWorkletNode === 'function') {
         try {
-          mediaRecorder = new MediaRecorder(recordStream);
-        } catch (e2) {
-          // Last resort: raw stream without live gain
-          recordUsedLiveGain = false;
-          mediaRecorder = mime
-            ? new MediaRecorder(mediaStream, { mimeType: mime })
-            : new MediaRecorder(mediaStream);
+          if (!recordWorkletLoaded) {
+            await audioCtx.audioWorklet.addModule('./js/capture-worklet.js');
+            recordWorkletLoaded = true;
+          }
+          recordWorkletNode = new AudioWorkletNode(audioCtx, 'voxclip-pcm-capture', {
+            numberOfInputs: 1,
+            numberOfOutputs: 1,
+            channelCount: 1,
+            channelCountMode: 'explicit'
+          });
+          recordSilentGain = audioCtx.createGain();
+          recordSilentGain.gain.value = 0;
+          recordWorkletNode.port.onmessage = (e) => {
+            const msg = e.data;
+            if (!msg) return;
+            if (msg.type === 'pcm' && msg.samples) {
+              recordPcmChunks.push(msg.samples);
+              recordPcmFrames += msg.samples.length;
+            }
+            if (msg.type === 'pcm' || msg.type === 'meter') {
+              if (msg.peak > recordLivePeak) recordLivePeak = msg.peak;
+              if (msg.peak > recordMaxPeakSession) recordMaxPeakSession = msg.peak;
+              recordLiveRms = msg.rms || 0;
+              if (msg.clipped || msg.peak >= 0.944) {
+                S.clipLatched = true;
+                updateClipBadgeUI();
+              }
+            }
+          };
+          recordGainNode.connect(recordWorkletNode);
+          recordWorkletNode.connect(recordSilentGain);
+          recordSilentGain.connect(audioCtx.destination);
+          recordUsingWorklet = true;
+          recordUsedLiveGain = true;
+        } catch (_) {
+          recordUsingWorklet = false;
+          recordWorkletNode = null;
         }
       }
 
-      mediaRecorder.ondataavailable = (e) => {
-        if (e.data && e.data.size > 0) recordChunks.push(e.data);
-      };
-      mediaRecorder.onerror = () => toast('Recording error.', 'error');
-      mediaRecorder.onstop = onRecordStop;
+      // Fallback: MediaRecorder when AudioWorklet is unavailable
+      if (!recordUsingWorklet) {
+        try {
+          recordScriptNode = audioCtx.createScriptProcessor(2048, 1, 1);
+          recordScriptNode.onaudioprocess = function(e) {
+            const input = e.inputBuffer.getChannelData(0);
+            let pk = 0;
+            let sumSq = 0;
+            for (let i = 0; i < input.length; i++) {
+              const s = input[i];
+              const a = Math.abs(s);
+              if (a > pk) pk = a;
+              sumSq += s * s;
+            }
+            recordPeakFromScript = pk;
+            recordLivePeak = Math.max(recordLivePeak, pk);
+            recordLiveRms = Math.sqrt(sumSq / Math.max(1, input.length));
+            if (pk > recordMaxPeakSession) recordMaxPeakSession = pk;
+            if (pk >= 0.944) {
+              S.clipLatched = true;
+              updateClipBadgeUI();
+            }
+          };
+          recordGainNode.connect(recordScriptNode);
+          recordScriptNode.connect(audioCtx.destination);
+        } catch (_) {}
+
+        let recordStream = mediaStream;
+        try {
+          recordDest = audioCtx.createMediaStreamDestination();
+          recordGainNode.connect(recordDest);
+          recordStream = recordDest.stream;
+          recordUsedLiveGain = true;
+        } catch (_) {
+          recordStream = mediaStream;
+          recordUsedLiveGain = false;
+        }
+
+        const mime = pickRecorderMime();
+        try {
+          mediaRecorder = mime
+            ? new MediaRecorder(recordStream, { mimeType: mime, audioBitsPerSecond: 192000 })
+            : new MediaRecorder(recordStream);
+        } catch (_) {
+          try {
+            mediaRecorder = new MediaRecorder(recordStream);
+          } catch (e2) {
+            recordUsedLiveGain = false;
+            mediaRecorder = mime
+              ? new MediaRecorder(mediaStream, { mimeType: mime })
+              : new MediaRecorder(mediaStream);
+          }
+        }
+
+        mediaRecorder.ondataavailable = (e) => {
+          if (e.data && e.data.size > 0) recordChunks.push(e.data);
+        };
+        mediaRecorder.onerror = () => toast('Recording error.', 'error');
+        mediaRecorder.onstop = onRecordStop;
+        try {
+          mediaRecorder.start(250);
+        } catch (_) {
+          mediaRecorder.start();
+        }
+      }
 
       S.recording = true;
       recordStartTs = performance.now();
@@ -3725,11 +4366,6 @@
       els.meterWrap.classList.add('show');
       els.meterWrap.setAttribute('aria-hidden', 'false');
 
-      try {
-        mediaRecorder.start(250);
-      } catch (_) {
-        mediaRecorder.start();
-      }
       const maxSec = (S.ui && S.ui.maxRecordSec) || 180;
       S.recCountdownTimer = setTimeout(() => {
         if (S.recording) {
@@ -3749,7 +4385,6 @@
         return;
       }
       lastMeterTime = now || performance.now();
-      // Keep live mic gain in sync if user moves slider mid-record
       if (recordGainNode) {
         recordGainNode.gain.value = Math.max(1, S.micLevel || 1);
       }
@@ -3757,53 +4392,93 @@
         audioCtx.resume().catch(() => {});
       }
 
-      // Prefer ScriptProcessorNode peak (works on all platforms inc. iPad Safari);
-      // fall back to AnalyserNode on platforms where ScriptProcessor wasn't created
-      let peak = recordPeakFromScript;
+      let peak = recordLivePeak || recordPeakFromScript;
+      let rms = recordLiveRms;
+      recordLivePeak = 0;
       if (peak < 0.0001 && recordAnalyser) {
-        const data = new Uint8Array(recordAnalyser.fftSize);
-        recordAnalyser.getByteTimeDomainData(data);
-        for (let i = 0; i < data.length; i++) {
-          const v = Math.abs(data[i] - 128) / 128;
-          if (v > peak) peak = v;
+        const data = new Float32Array(recordAnalyser.fftSize);
+        if (typeof recordAnalyser.getFloatTimeDomainData === 'function') {
+          recordAnalyser.getFloatTimeDomainData(data);
+          let sumSq = 0;
+          for (let i = 0; i < data.length; i++) {
+            const v = data[i];
+            const a = Math.abs(v);
+            if (a > peak) peak = a;
+            sumSq += v * v;
+          }
+          rms = Math.sqrt(sumSq / data.length);
         }
       }
 
-      // Meter already after gain node when live boost is active
       const visualBoost = recordUsedLiveGain ? 1 : Math.min(4, S.micLevel || 1);
       const effectivePeak = Math.min(1, peak * visualBoost);
+      const effectiveRms = Math.min(effectivePeak, rms * visualBoost);
+      if (effectivePeak >= 0.944) {
+        S.clipLatched = true;
+        updateClipBadgeUI();
+      }
 
-      // Smooth decay for natural VU meter physics
+      // Smooth decay for Peak & RMS bars
       if (effectivePeak > meterSmoothPeak) {
         meterSmoothPeak = effectivePeak;
       } else {
-        meterSmoothPeak = Math.max(0, meterSmoothPeak * 0.88 - 0.002);
+        meterSmoothPeak = Math.max(0, meterSmoothPeak * 0.87 - 0.002);
+      }
+      if (effectiveRms > meterSmoothRms) {
+        meterSmoothRms = effectiveRms;
+      } else {
+        meterSmoothRms = Math.max(0, meterSmoothRms * 0.84 - 0.0015);
       }
 
-      // Non-linear power scale (0.4 exponent) so quiet-to-normal speech (0.005 to 0.1 peak)
-      // produces clear, responsive bar movement (12% to 40%+) instead of flat 1%
-      let pct = 0;
-      if (meterSmoothPeak > 0.001) {
-        pct = Math.min(100, Math.round(Math.pow(meterSmoothPeak, 0.4) * 100));
-      }
+      // Map -60..0 dBFS onto 0..100% meter width for studio-grade readability
+      const peakDb = meterSmoothPeak > 1e-4 ? 20 * Math.log10(meterSmoothPeak) : -60;
+      const rmsDb = meterSmoothRms > 1e-4 ? 20 * Math.log10(meterSmoothRms) : -60;
+      const peakPct = Math.max(0, Math.min(100, ((peakDb + 60) / 60) * 100));
+      const rmsPct = Math.max(0, Math.min(100, ((rmsDb + 60) / 60) * 100));
 
-      els.meterBar.style.width = pct + '%';
+      if (els.meterRmsBar) els.meterRmsBar.style.width = rmsPct.toFixed(1) + '%';
+      els.meterBar.style.width = peakPct.toFixed(1) + '%';
+      if (els.meterDbReadout) {
+        els.meterDbReadout.textContent = meterSmoothPeak > 1e-4
+          ? (peakDb.toFixed(1) + ' dBFS')
+          : '-∞ dBFS';
+      }
       const elapsed = (performance.now() - recordStartTs) / 1000;
       els.recTimer.textContent = fmtTime(elapsed, false);
       recordMeterRaf = requestAnimationFrame(meterTick);
     }
 
+    let recordStopping = false;
+
     function stopRecording() {
       cancelRecCountdown();
-      if (!S.recording || !mediaRecorder) return;
+      if (!S.recording || recordStopping) return;
+      recordStopping = true;
+      if (recordUsingWorklet) {
+        try {
+          if (recordWorkletNode && recordWorkletNode.port) {
+            recordWorkletNode.port.postMessage({ type: 'stop' });
+          }
+        } catch (_) {}
+        // Small tick allows any final worklet flush message to arrive
+        setTimeout(onRecordStop, 25);
+        return;
+      }
+      if (!mediaRecorder) {
+        onRecordStop();
+        return;
+      }
       try {
         if (mediaRecorder.state !== 'inactive') mediaRecorder.stop();
+        else onRecordStop();
       } catch (_) {
         onRecordStop();
       }
     }
 
     async function onRecordStop() {
+      if (!S.recording && !recordUsingWorklet && !mediaRecorder && !recordStopping) return;
+      recordStopping = false;
       cancelAnimationFrame(recordMeterRaf);
       S.recording = false;
       els.btnRecord.classList.remove('recording');
@@ -3812,52 +4487,101 @@
       els.meterWrap.classList.remove('show');
       els.meterWrap.setAttribute('aria-hidden', 'true');
       els.meterBar.style.width = '0%';
+      if (els.meterRmsBar) els.meterRmsBar.style.width = '0%';
+      if (els.meterDbReadout) els.meterDbReadout.textContent = '-∞ dBFS';
 
       if (mediaStream) {
-        mediaStream.getTracks().forEach((t) => t.stop());
+        mediaStream.getTracks().forEach((t) => { t.onended = null; t.stop(); });
         mediaStream = null;
       }
+      try { if (recordWorkletNode) { recordWorkletNode.port.onmessage = null; recordWorkletNode.disconnect(); } } catch (_) {}
+      try { if (recordSilentGain) recordSilentGain.disconnect(); } catch (_) {}
       try { if (recordGainNode) recordGainNode.disconnect(); } catch (_) {}
       try { if (recordScriptNode) { recordScriptNode.onaudioprocess = null; recordScriptNode.disconnect(); } } catch (_) {}
       try { if (recordDest) recordDest.disconnect(); } catch (_) {}
+      recordWorkletNode = null;
+      recordSilentGain = null;
       recordAnalyser = null;
       recordGainNode = null;
       recordScriptNode = null;
       recordPeakFromScript = 0;
       recordDest = null;
       meterSmoothPeak = 0;
+      meterSmoothRms = 0;
 
-      const mime = (mediaRecorder && mediaRecorder.mimeType) || 'audio/webm';
-      mediaRecorder = null;
-      const blob = new Blob(recordChunks, { type: mime });
-      recordChunks = [];
+      const wasWorklet = recordUsingWorklet;
+      recordUsingWorklet = false;
       const usedLive = recordUsedLiveGain;
       recordUsedLiveGain = false;
-
-      if (!blob.size) {
-        toast('Recording too short — try again.', 'error');
-        return;
-      }
+      const clippedSession = !!S.clipLatched;
+      const rawPeakSession = recordMaxPeakSession;
+      recordMaxPeakSession = 0;
 
       try {
         ensureAudioCtx();
-        const ab = await blob.arrayBuffer();
-        const decoded = await safeDecodeAudioData(audioCtx, ab);
-        let mono = toMonoBuffer(decoded);
-        // Auto peak-normalize (up to 32×). If live Web Audio gain was not used,
-        // also bake Mic level here so quiet iPad captures still land loud enough.
-        const extra = usedLive ? 1 : Math.max(1, S.micLevel || 1);
-        mono = normalizeRecordingBuffer(mono, { extraGain: extra, maxGain: MAX_NORM_GAIN });
-        // Safety second pass: if still quiet after caps, force target with remaining headroom
-        const peakAfter = peakOf(mono);
-        if (peakAfter > 1e-8 && peakAfter < 0.35) {
-          const boost = Math.min(TARGET_PEAK / peakAfter, 12);
-          mono = applyBufferGain(mono, boost);
+        let mono = null;
+        let captureFormat = '32-bit PCM';
+
+        if (wasWorklet) {
+          const chunks = recordPcmChunks;
+          const totalFrames = recordPcmFrames;
+          recordPcmChunks = [];
+          recordPcmFrames = 0;
+          if (!totalFrames || totalFrames < Math.floor(audioCtx.sampleRate * 0.05)) {
+            toast('Recording too short — try again.', 'error');
+            return;
+          }
+          mono = audioCtx.createBuffer(1, totalFrames, audioCtx.sampleRate);
+          const dst = mono.getChannelData(0);
+          let off = 0;
+          for (let i = 0; i < chunks.length; i++) {
+            dst.set(chunks[i], off);
+            off += chunks[i].length;
+          }
+        } else {
+          captureFormat = 'WebAudio';
+          const mime = (mediaRecorder && mediaRecorder.mimeType) || 'audio/webm';
+          mediaRecorder = null;
+          const blob = new Blob(recordChunks, { type: mime });
+          recordChunks = [];
+          if (!blob.size) {
+            toast('Recording too short — try again.', 'error');
+            return;
+          }
+          const ab = await blob.arrayBuffer();
+          const decoded = await safeDecodeAudioData(audioCtx, ab);
+          mono = toMonoBuffer(decoded);
+        }
+
+        // Remove hardware DC bias before headroom normalization
+        if (typeof removeDcOffset === 'function') {
+          mono = removeDcOffset(mono);
+        }
+        const preNormPeak = peakOf(mono);
+        // Smart headroom-preserving normalize: avoid boosting near-silence into hiss
+        if (preNormPeak > 0.002) {
+          const extra = usedLive ? 1 : Math.max(1, S.micLevel || 1);
+          mono = normalizeRecordingBuffer(mono, { extraGain: extra, maxGain: MAX_NORM_GAIN });
+          const peakAfter = peakOf(mono);
+          if (peakAfter > 0.002 && peakAfter < 0.35) {
+            const boost = Math.min(LIMITER_PEAK / peakAfter, 8);
+            mono = applyBufferGain(mono, boost);
+          }
         }
         if (mono.duration < 0.05) {
           toast('Recording too short — try again.', 'error');
           return;
         }
+
+        const peakDb = rawPeakSession > 1e-6
+          ? 20 * Math.log10(Math.min(1, rawPeakSession))
+          : (preNormPeak > 1e-6 ? 20 * Math.log10(Math.min(1, preNormPeak)) : -96);
+        const captureStats = {
+          format: captureFormat,
+          sampleRate: mono.sampleRate,
+          peakDb,
+          clipped: clippedSession
+        };
 
         const isAppend = S.recMode === 'append' && !!S.buffer && S.buffer.length > 0;
         if (isAppend) {
@@ -3865,14 +4589,16 @@
           pushRecordTake(combined, { name: 'Take ' + (takeCounter + 1) + ' (Appended)' });
           const curTake = recordHistory[recordHistoryIndex];
           const takeLabel = curTake ? curTake.name : ('Take ' + takeCounter);
-          setBuffer(combined, { name: 'Recording (' + takeLabel + ')', clearVideo: true, fromRecHistory: true });
+          setBuffer(combined, { name: 'Recording (' + takeLabel + ')', clearVideo: true, fromRecHistory: true, captureStats });
           toast('Appended with crossfade (' + takeLabel + ')', 'ok');
         } else {
           pushRecordTake(mono);
           const curTake = recordHistory[recordHistoryIndex];
           const takeLabel = curTake ? curTake.name : ('Take ' + takeCounter);
-          setBuffer(mono, { name: 'Recording (' + takeLabel + ')', clearVideo: true, fromRecHistory: true });
-          toast('Recording ready (' + takeLabel + ')', 'ok');
+          setBuffer(mono, { name: 'Recording (' + takeLabel + ')', clearVideo: true, fromRecHistory: true, captureStats });
+          toast(clippedSession
+            ? 'Recording ready (' + takeLabel + ') — clipping detected; try lowering Mic level'
+            : 'Recording ready (' + takeLabel + ' · ' + captureFormat + ')', clippedSession ? 'error' : 'ok');
         }
       } catch (e) {
         console.error(e);
@@ -4027,42 +4753,21 @@
        ========================================================= */
     async function renderWithFx(sourceBuf, fx) {
       ensureAudioCtx();
-      let buf = sourceBuf;
-      // Pre-cleanup strip
-      if ((fx.humNotch || 0) > 0) buf = applyHumNotch(buf, fx.humNotch);
-      if ((fx.gateThreshold || -100) > -95) {
-        buf = applyNoiseGate(buf, { thresholdDb: fx.gateThreshold, releaseSec: fx.gateRelease });
-      }
-      if ((fx.deEssAmount || 0) > 0.01) {
-        buf = applyDeEsser(buf, { amount: fx.deEssAmount, freq: fx.deEssFreq || 6500 });
-      }
-
-      if (fx.reverse) buf = reverseBuffer(buf);
-
-      const semi = fx.pitchSemi || 0;
-      const cents = fx.pitchCents || 0;
-      if (Math.abs(semi) > 1e-4 || Math.abs(cents) > 1e-4) {
-        buf = pitchShiftKeepLength(buf, semi, { mode: fx.pitchMode || 'hq', cents });
-      }
-
-      if ((fx.harmonyMix || 0) > 0.01 && fx.harmonyPreset && fx.harmonyPreset !== 'none') {
-        buf = applyHarmonizer(buf, fx);
-      }
-      if ((fx.vocoderMix || 0) > 0.01) {
-        buf = applyVocoder(buf, fx);
-      }
-
-      if ((fx.fadeIn || 0) > 0.001 || (fx.fadeOut || 0) > 0.001 || (fx.bitcrush || 0) > 0.001 || (fx.sampleRateCrush || 0) > 0.001) {
-        buf = applyFadesAndCrush(buf, fx);
-      }
+      const buf = runOfflineDspChainSync(sourceBuf, fx);
 
       const rate = Math.max(0.25, Math.min(4, fx.speed || 1));
       const tail = (fx.reverbMix > 0 ? (fx.reverbDecay || 0) : 0) + (fx.delayMix > 0 ? (fx.delayTime || 0) : 0) + 0.5;
       const outDuration = buf.duration / rate + tail;
       const frames = Math.max(1, Math.ceil(outDuration * buf.sampleRate));
-      const offline = new OfflineAudioContext(1, frames, buf.sampleRate);
+      const useStereo = (fx.reverbMix || 0) > 0.001 || (fx.chorus || 0) > 0.001 || (fx.flanger || 0) > 0.001;
+      const offline = new OfflineAudioContext(useStereo ? 2 : 1, frames, buf.sampleRate);
 
-      const chain = buildFxChain(offline, fx, { offline: true, preBaked: true });
+      const chain = buildFxChain(offline, fx, {
+        offline: true,
+        preBaked: true,
+        speakerProfile: S.speakerProfile || 'auto',
+        detectedF0Hz: S.detectedF0Hz || 0
+      });
       chain.output.connect(offline.destination);
 
       const src = offline.createBufferSource();
@@ -4081,7 +4786,9 @@
       src.start(0);
 
       let rendered = await offline.startRendering();
-      rendered = toMonoBuffer(rendered);
+      if (!useStereo) {
+        rendered = toMonoBuffer(rendered);
+      }
       rendered = applyPeakLimiter(rendered, LIMITER_PEAK);
       if ((fx.ambienceMix || 0) > 0.001 && fx.ambiencePreset && fx.ambiencePreset !== 'none') {
         rendered = applyAmbienceSoundscape(rendered, fx);
@@ -4246,18 +4953,27 @@
         } else {
           try {
             const lamejs = await loadLame();
-            const mp3enc = new lamejs.Mp3Encoder(1, buf.sampleRate, 192);
-            const samples = buf.getChannelData(0);
+            const isStereo = buf.numberOfChannels >= 2;
+            const mp3enc = new lamejs.Mp3Encoder(isStereo ? 2 : 1, buf.sampleRate, 192);
+            const leftF = buf.getChannelData(0);
+            const rightF = isStereo ? buf.getChannelData(1) : null;
             const block = 1152;
-            const int16 = new Int16Array(samples.length);
-            for (let i = 0; i < samples.length; i++) {
-              const s = Math.max(-1, Math.min(1, samples[i]));
-              int16[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
-            }
+            const toInt16 = (arr) => {
+              const out = new Int16Array(arr.length);
+              for (let i = 0; i < arr.length; i++) {
+                const s = Math.max(-1, Math.min(1, arr[i]));
+                out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+              }
+              return out;
+            };
+            const left16 = toInt16(leftF);
+            const right16 = rightF ? toInt16(rightF) : null;
             const parts = [];
-            for (let i = 0; i < int16.length; i += block) {
-              const chunk = int16.subarray(i, i + block);
-              const mp3buf = mp3enc.encodeBuffer(chunk);
+            for (let i = 0; i < left16.length; i += block) {
+              const lc = left16.subarray(i, i + block);
+              const mp3buf = right16
+                ? mp3enc.encodeBuffer(lc, right16.subarray(i, i + block))
+                : mp3enc.encodeBuffer(lc);
               if (mp3buf.length) parts.push(mp3buf);
             }
             const end = mp3enc.flush();
@@ -4340,9 +5056,10 @@
         }
       });
 
-      if (target === 'xy') {
-        setTimeout(() => drawXyPad(), 20);
-      }
+      requestAnimationFrame(() => {
+        resizeWave();
+        if (target === 'xy' || target === 'all') drawXyPad();
+      });
       if (target === 'lab' && els.labDetails) {
         els.labDetails.open = true;
       }
@@ -4810,6 +5527,7 @@
     function rebuildFxPanel() {
       const root = els.fxPanel;
       root.replaceChildren();
+      syncGenderUI();
       syncVocalCleanupUI();
       syncAmbienceUI();
       for (const group of FX_META) {
@@ -4964,10 +5682,52 @@
       return true;
     }
 
+    function formatGenderShift(v) {
+      const n = Number(v) || 0;
+      if (Math.abs(n) < 0.02) return 'Natural (0%)';
+      const pct = Math.round(Math.abs(n) * 100);
+      return (n < 0 ? 'Masculine ' : 'Feminine ') + pct + '%';
+    }
+
+    function syncGenderUI() {
+      const gShift = Number(S.fx.genderShift) || 0;
+      const gTarget = S.fx.genderTarget || 'none';
+      const breath = Number(S.fx.breathiness) || 0;
+      if (els.genderShiftSlider) els.genderShiftSlider.value = String(gShift);
+      if (els.genderShiftVal) els.genderShiftVal.textContent = formatGenderShift(gShift);
+      if (els.genderTargetSelect) els.genderTargetSelect.value = gTarget;
+      if (els.speakerProfileSelect) els.speakerProfileSelect.value = S.speakerProfile || 'auto';
+      if (els.breathinessSlider) els.breathinessSlider.value = String(breath);
+      if (els.breathinessVal) els.breathinessVal.textContent = Math.round(breath * 100) + '%';
+      if (els.genderCalibrationMeta && typeof resolveGenderTransform === 'function') {
+        const res = resolveGenderTransform(S.fx, {
+          speakerProfile: S.speakerProfile || 'auto',
+          detectedF0Hz: S.detectedF0Hz || 0
+        });
+        const sign = (x) => (x >= 0 ? '+' : '') + x.toFixed(1);
+        const baseText = (S.speakerProfile === 'auto' && S.detectedF0Hz > 0)
+          ? ('Detected ' + Math.round(S.detectedF0Hz) + ' Hz (' + (S.detectedRegister || 'voice') + ')')
+          : ('Baseline: ' + (S.speakerProfile === 'auto' ? 'Auto' : S.speakerProfile + ' ~' + Math.round(res.sourceF0) + ' Hz'));
+        els.genderCalibrationMeta.textContent =
+          baseText + ' · F0 ' + sign(res.pitchSemiDelta) + ' st · VTL ' + sign(res.formantSemiDelta) + ' st';
+      }
+    }
+
     function syncVocalCleanupUI() {
+      if (els.denoiseAmount) {
+        const d = S.fx.denoiseAmount != null ? S.fx.denoiseAmount : 0;
+        els.denoiseAmount.value = String(d);
+        if (els.denoiseAmountVal) els.denoiseAmountVal.textContent = Math.round(d * 100) + '%';
+      }
+      if (els.vocalClarity) {
+        const c = S.fx.vocalClarity != null ? S.fx.vocalClarity : 0;
+        els.vocalClarity.value = String(c);
+        if (els.vocalClarityVal) els.vocalClarityVal.textContent = Math.round(c * 100) + '%';
+      }
       if (els.gateThreshold) {
-        els.gateThreshold.value = String(S.fx.gateThreshold != null ? S.fx.gateThreshold : -100);
-        if (els.gateThresholdVal) els.gateThresholdVal.textContent = (S.fx.gateThreshold != null ? S.fx.gateThreshold : -100) + ' dB';
+        const g = S.fx.gateThreshold != null ? S.fx.gateThreshold : -100;
+        els.gateThreshold.value = String(g);
+        if (els.gateThresholdVal) els.gateThresholdVal.textContent = g <= -95 ? 'Off' : (g + ' dB');
       }
       if (els.deEssAmount) {
         els.deEssAmount.value = String(S.fx.deEssAmount != null ? S.fx.deEssAmount : 0);
@@ -5063,6 +5823,7 @@
           }
         }
       }
+      syncGenderUI();
       syncVocalCleanupUI();
       syncAmbienceUI();
       renderPresets();
@@ -5074,7 +5835,11 @@
       const offlineUnchanged = (currentFp === lastBakedFingerprint && S.previewBuf != null);
 
       if (offlineUnchanged && S.playing && activePlayChain && activePlayChain.updateLiveParams && !S.comparingDry) {
-        activePlayChain.updateLiveParams(S.fx, { inputGain: S.inputGain });
+        activePlayChain.updateLiveParams(S.fx, {
+          inputGain: S.inputGain,
+          speakerProfile: S.speakerProfile || 'auto',
+          detectedF0Hz: S.detectedF0Hz || 0
+        });
       } else {
         invalidatePreview();
         if (restart && S.playing) startPlayback();
@@ -6090,6 +6855,52 @@
       }).catch(() => {});
     }
 
+    function initPwaInstall() {
+      if (!els.btnInstallPwa) return;
+      const isStandalone = (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) ||
+        window.navigator.standalone === true;
+      if (isStandalone) {
+        els.btnInstallPwa.hidden = true;
+        return;
+      }
+
+      window.addEventListener('beforeinstallprompt', (e) => {
+        e.preventDefault();
+        deferredInstallPrompt = e;
+        els.btnInstallPwa.hidden = false;
+      });
+      window.addEventListener('appinstalled', () => {
+        deferredInstallPrompt = null;
+        els.btnInstallPwa.hidden = true;
+        toast('VoxClip Studio installed for offline use!', 'ok');
+      });
+
+      const isIosSafari = isIPadOrIOS() && /Safari/i.test(navigator.userAgent || '') && !/CriOS|FxiOS/i.test(navigator.userAgent || '');
+      if (isIosSafari) {
+        els.btnInstallPwa.hidden = false;
+      }
+
+      els.btnInstallPwa.addEventListener('click', async () => {
+        if (deferredInstallPrompt) {
+          try {
+            deferredInstallPrompt.prompt();
+            const choice = await deferredInstallPrompt.userChoice;
+            if (choice && choice.outcome === 'accepted') {
+              els.btnInstallPwa.hidden = true;
+            }
+          } catch (_) {}
+          deferredInstallPrompt = null;
+          return;
+        }
+        if (els.iosInstallModal) {
+          showModal(els.iosInstallModal);
+        }
+      });
+      if (els.iosInstallClose && els.iosInstallModal) {
+        els.iosInstallClose.addEventListener('click', () => hideModal(els.iosInstallModal));
+      }
+    }
+
     /* =========================================================
        Wire events
        ========================================================= */
@@ -6316,11 +7127,133 @@
         });
       }
 
-      // Vocal Cleanup Strip
+      // Studio Mic Selector, Capture Mode & Clip Badge
+      if (els.micDeviceSelect) {
+        els.micDeviceSelect.addEventListener('change', () => {
+          S.micDeviceId = els.micDeviceSelect.value || 'default';
+          S.ui = S.ui || {};
+          S.ui.micDeviceId = S.micDeviceId;
+          schedulePersist();
+        });
+      }
+      if (els.btnRefreshMics) {
+        els.btnRefreshMics.addEventListener('click', () => refreshMicDevices(true));
+      }
+      if (els.btnCaptureStudio) {
+        els.btnCaptureStudio.addEventListener('click', () => setCaptureMode('studio', true));
+      }
+      if (els.btnCaptureClean) {
+        els.btnCaptureClean.addEventListener('click', () => setCaptureMode('clean', true));
+      }
+      if (els.meterClipBadge) {
+        els.meterClipBadge.addEventListener('click', resetClipBadge);
+      }
+      if (navigator.mediaDevices && typeof navigator.mediaDevices.addEventListener === 'function') {
+        navigator.mediaDevices.addEventListener('devicechange', () => refreshMicDevices(false));
+      }
+
+      // Voice Gender & Speaker Calibration
+      if (els.genderShiftSlider) {
+        let gPushed = false;
+        const markG = () => { if (!gPushed) { pushHistory(); gPushed = true; } };
+        els.genderShiftSlider.addEventListener('pointerdown', markG);
+        els.genderShiftSlider.addEventListener('touchstart', markG, { passive: true });
+        const endG = () => { gPushed = false; };
+        els.genderShiftSlider.addEventListener('pointerup', endG);
+        els.genderShiftSlider.addEventListener('change', endG);
+        const onGenderShift = () => {
+          S.fx.genderShift = parseFloat(els.genderShiftSlider.value) || 0;
+          syncGenderUI();
+          const labEl = document.getElementById('fx_genderShift');
+          const labVal = document.querySelector('[data-val="genderShift"]');
+          if (labEl) labEl.value = String(S.fx.genderShift);
+          if (labVal) labVal.textContent = formatFxVal('genderShift', S.fx.genderShift, '');
+          onFxEdited(false);
+        };
+        els.genderShiftSlider.addEventListener('input', onGenderShift);
+        els.genderShiftSlider.addEventListener('change', onGenderShift);
+      }
+      if (els.genderTargetSelect) {
+        els.genderTargetSelect.addEventListener('change', () => {
+          pushHistory();
+          S.fx.genderTarget = els.genderTargetSelect.value || 'none';
+          if (S.fx.genderTarget === 'masculine' && Math.abs(S.fx.genderShift || 0) < 0.05) S.fx.genderShift = -0.68;
+          else if (S.fx.genderTarget === 'feminine' && Math.abs(S.fx.genderShift || 0) < 0.05) S.fx.genderShift = 0.68;
+          else if (S.fx.genderTarget === 'neutral') S.fx.genderShift = 0;
+          syncGenderUI();
+          const labEl = document.getElementById('fx_genderTarget');
+          if (labEl) labEl.value = S.fx.genderTarget;
+          onFxEdited(true);
+        });
+      }
+      if (els.speakerProfileSelect) {
+        els.speakerProfileSelect.addEventListener('change', () => {
+          S.speakerProfile = els.speakerProfileSelect.value || 'auto';
+          S.ui = S.ui || {};
+          S.ui.speakerProfile = S.speakerProfile;
+          syncGenderUI();
+          schedulePersist();
+          invalidatePreview();
+        });
+      }
+      if (els.breathinessSlider) {
+        const onBreath = () => {
+          S.fx.breathiness = parseFloat(els.breathinessSlider.value) || 0;
+          syncGenderUI();
+          const labEl = document.getElementById('fx_breathiness');
+          const labVal = document.querySelector('[data-val="breathiness"]');
+          if (labEl) labEl.value = String(S.fx.breathiness);
+          if (labVal) labVal.textContent = formatFxVal('breathiness', S.fx.breathiness, '');
+          onFxEdited(false);
+        };
+        els.breathinessSlider.addEventListener('input', onBreath);
+        els.breathinessSlider.addEventListener('change', onBreath);
+      }
+      if (els.btnResetGender) {
+        els.btnResetGender.addEventListener('click', () => {
+          pushHistory();
+          S.fx.genderShift = 0;
+          S.fx.genderTarget = 'none';
+          S.fx.breathiness = 0;
+          syncGenderUI();
+          rebuildFxPanel();
+          onFxEdited(true);
+          toast('Voice gender transform reset');
+        });
+      }
+
+      // Vocal Cleanup Strip & Speech Clarity
+      if (els.denoiseAmount) {
+        const onDenoise = () => {
+          S.fx.denoiseAmount = parseFloat(els.denoiseAmount.value) || 0;
+          if (els.denoiseAmountVal) els.denoiseAmountVal.textContent = Math.round(S.fx.denoiseAmount * 100) + '%';
+          const labEl = document.getElementById('fx_denoiseAmount');
+          const labVal = document.querySelector('[data-val="denoiseAmount"]');
+          if (labEl) labEl.value = String(S.fx.denoiseAmount);
+          if (labVal) labVal.textContent = formatFxVal('denoiseAmount', S.fx.denoiseAmount, '');
+          onFxEdited(false);
+        };
+        els.denoiseAmount.addEventListener('input', onDenoise);
+        els.denoiseAmount.addEventListener('change', onDenoise);
+      }
+      if (els.btnAutoLearnNoise) els.btnAutoLearnNoise.addEventListener('click', autoLearnNoiseFloor);
+      if (els.vocalClarity) {
+        const onClarity = () => {
+          S.fx.vocalClarity = parseFloat(els.vocalClarity.value) || 0;
+          if (els.vocalClarityVal) els.vocalClarityVal.textContent = Math.round(S.fx.vocalClarity * 100) + '%';
+          const labEl = document.getElementById('fx_vocalClarity');
+          const labVal = document.querySelector('[data-val="vocalClarity"]');
+          if (labEl) labEl.value = String(S.fx.vocalClarity);
+          if (labVal) labVal.textContent = formatFxVal('vocalClarity', S.fx.vocalClarity, '');
+          onFxEdited(false);
+        };
+        els.vocalClarity.addEventListener('input', onClarity);
+        els.vocalClarity.addEventListener('change', onClarity);
+      }
       if (els.gateThreshold) {
         const onGate = () => {
           S.fx.gateThreshold = parseFloat(els.gateThreshold.value);
-          if (els.gateThresholdVal) els.gateThresholdVal.textContent = S.fx.gateThreshold + ' dB';
+          if (els.gateThresholdVal) els.gateThresholdVal.textContent = S.fx.gateThreshold <= -95 ? 'Off' : (S.fx.gateThreshold + ' dB');
           onFxEdited(false);
         };
         els.gateThreshold.addEventListener('input', onGate);
@@ -6841,24 +7774,81 @@
       window.addEventListener('offline', updateOnline);
 
       // Backdrop click closes modals
-      [els.saveModal, els.settingsModal, els.moreSkipModal, els.resetAudioModal, els.deleteRecordModal, els.resetProjectModal, els.packModal, els.projectModal, els.liveMonitorModal, els.batchExportModal].forEach((m) => {
+      [els.saveModal, els.settingsModal, els.moreSkipModal, els.resetAudioModal, els.deleteRecordModal, els.resetProjectModal, els.packModal, els.projectModal, els.liveMonitorModal, els.batchExportModal, els.iosInstallModal].forEach((m) => {
         if (!m) return;
         m.addEventListener('click', (e) => {
           if (e.target === m) hideModal(m);
         });
       });
 
-      const handleAppInactive = () => {
+      const handleAppInactive = (isPageHide) => {
         flushPersist();
         if (S.liveMonitoring) stopLiveMonitor();
         if (S.playing) stopPlayback(false);
-        if (audioCtx && audioCtx.state === 'running') {
+        if (isPageHide && S.recording) {
+          stopRecording();
+        }
+        // Only suspend AudioContext when not actively recording so desktop background-tab capture survives
+        if (!S.recording && audioCtx && audioCtx.state === 'running') {
           audioCtx.suspend().catch(() => {});
         }
       };
-      window.addEventListener('pagehide', handleAppInactive);
+
+      const handleAppResume = (fromBfcache) => {
+        // Recover closed/suspended/interrupted AudioContext on return from another tab or app
+        if (audioCtx) {
+          if (audioCtx.state === 'closed') {
+            resetAudioCtxInstance();
+          } else if (audioCtx.state === 'suspended' || audioCtx.state === 'interrupted') {
+            audioCtx.resume().catch(() => {});
+          }
+        }
+        // If OS killed the mic track while app was backgrounded, finalize & save the take cleanly
+        if (S.recording && mediaStream) {
+          const liveTracks = mediaStream.getAudioTracks().filter((t) => t.readyState === 'live');
+          if (!liveTracks.length) {
+            stopRecording();
+          }
+        }
+        if (S.liveMonitoring && S.liveMonitorStream) {
+          const liveTracks = S.liveMonitorStream.getAudioTracks().filter((t) => t.readyState === 'live');
+          if (!liveTracks.length) {
+            stopLiveMonitor();
+          }
+        }
+        // Never wake up stuck on "Applying FX…" if OS throttled/killed background DSP worker
+        if (!S.baking && els.bakeOverlay && els.bakeOverlay.classList.contains('show')) {
+          clearDspWorkerWatchdog();
+          try { if (dspWorker) dspWorker.terminate(); } catch (_) {}
+          dspWorker = null;
+          els.bakeOverlay.classList.remove('show');
+          if (S.buffer) rebuildPreview();
+        } else if (fromBfcache && S.buffer && !S.previewBuf && !S.baking) {
+          rebuildPreview();
+        }
+        // Refresh canvases & mic list (e.g., iOS blank-canvas recovery & AirPods/USB mic changes)
+        requestAnimationFrame(() => {
+          resizeWave();
+          drawXyPad();
+          updateTransportEnabled();
+          updateTimeChip();
+        });
+        refreshMicDevices(false);
+      };
+
+      window.addEventListener('pagehide', () => handleAppInactive(true));
+      window.addEventListener('pageshow', (e) => handleAppResume(!!(e && e.persisted)));
       window.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'hidden') handleAppInactive();
+        if (document.visibilityState === 'hidden') handleAppInactive(false);
+        else if (document.visibilityState === 'visible') handleAppResume(false);
+      });
+      window.addEventListener('focus', () => {
+        if (document.visibilityState === 'visible') {
+          if (audioCtx && (audioCtx.state === 'suspended' || audioCtx.state === 'interrupted')) {
+            audioCtx.resume().catch(() => {});
+          }
+          requestAnimationFrame(() => { resizeWave(); drawXyPad(); });
+        }
       });
     }
 
@@ -6949,20 +7939,12 @@
       updateTimeChip();
       updateOnline();
 
-      // Initialize Phase 1-4 UI state
-      if (els.gateThreshold) {
-        els.gateThreshold.value = String(S.fx.gateThreshold || -100);
-        if (els.gateThresholdVal) els.gateThresholdVal.textContent = (S.fx.gateThreshold || -100) + ' dB';
-      }
-      if (els.deEssAmount) {
-        els.deEssAmount.value = String(S.fx.deEssAmount || 0);
-        if (els.deEssAmountVal) els.deEssAmountVal.textContent = Math.round((S.fx.deEssAmount || 0) * 100) + '%';
-      }
-      if (els.humNotchSelect) {
-        els.humNotchSelect.value = String(S.fx.humNotch || 0);
-      }
+      // Initialize UI state
+      syncCaptureModeUI();
+      syncGenderUI();
+      syncVocalCleanupUI();
       if (els.lufsTargetSelect) {
-        els.lufsTargetSelect.value = String(S.lufsTarget || '-14');
+        els.lufsTargetSelect.value = String(S.lufsTarget || '-16');
       }
       if (els.xyAxisMode) {
         els.xyAxisMode.value = String(S.xyAxisMode || 'pitch-formant');
@@ -6974,23 +7956,28 @@
       setVisMode(S.visMode || 'waveform');
 
       wire();
+      refreshMicDevices(false);
+      initPwaInstall();
       initBatteryMonitor();
       applyEcoModeState();
       resizeWave();
       registerSW();
       updateWorkflowGuide();
 
-      // Unlock audio on first gesture (iOS/iPad)
-      const unlock = () => {
+      // Keep audio unlocked on initial gesture AND after tab/app toggles (iOS/iPad/mobile)
+      const wakeAudioOnGesture = () => {
         try {
-          ensureAudioCtx();
-          audioCtx.resume();
+          if (!audioCtx || audioCtx.state === 'closed') {
+            ensureAudioCtx();
+          }
+          if (audioCtx && audioCtx.state !== 'running') {
+            audioCtx.resume().catch(() => {});
+          }
         } catch (_) {}
-        window.removeEventListener('pointerdown', unlock);
-        window.removeEventListener('touchstart', unlock);
       };
-      window.addEventListener('pointerdown', unlock, { once: true });
-      window.addEventListener('touchstart', unlock, { once: true, passive: true });
+      window.addEventListener('pointerdown', wakeAudioOnGesture, { passive: true });
+      window.addEventListener('touchstart', wakeAudioOnGesture, { passive: true });
+      window.addEventListener('keydown', wakeAudioOnGesture, { passive: true });
     }
 
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);

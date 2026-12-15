@@ -1,5 +1,5 @@
 /* VoxClip Studio service worker — GitHub Pages friendly (relative scope) */
-const CACHE = 'voxclip-studio-v3-4';
+const CACHE = 'voxclip-studio-v3-8';
 const PRECACHE = [
   './',
   './index.html',
@@ -53,6 +53,7 @@ self.addEventListener('fetch', (event) => {
       const networkFirst = req.mode === 'navigate' ||
         url.pathname.endsWith('.html') ||
         url.pathname.endsWith('/') ||
+        url.pathname.endsWith('.js') ||
         url.pathname.endsWith('.json') ||
         url.pathname.endsWith('.webmanifest');
       if (networkFirst) {

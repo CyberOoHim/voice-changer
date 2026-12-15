@@ -1833,6 +1833,153 @@
       color: #7dd3fc;
       font-weight: 700;
     }
+    /* Studio Capture Strip (Mic Selector + Studio Raw / Clean Voice) */
+    .capture-strip {
+      display: grid;
+      gap: 8px;
+      margin-bottom: 10px;
+      padding: 8px 10px;
+      background: rgba(12, 18, 27, 0.72);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+    }
+    .capture-strip-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .capture-mic-select {
+      flex: 1 1 170px;
+      min-width: 0;
+      min-height: 36px;
+      padding: 0 10px;
+      border-radius: 8px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      font-size: .8rem;
+      color: var(--text);
+    }
+    .capture-mode-seg {
+      display: inline-flex;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 2px;
+      gap: 2px;
+      flex-shrink: 0;
+    }
+    .capture-mode-seg button {
+      min-height: 32px;
+      min-width: 0;
+      padding: 0.2rem 0.65rem;
+      border: 1px solid transparent;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--muted);
+      font-size: .75rem;
+      font-weight: 600;
+    }
+    .capture-mode-seg button.active {
+      background: rgba(56, 189, 248, 0.16);
+      border-color: rgba(56, 189, 248, 0.45);
+      color: #e0f2fe;
+    }
+    .capture-hint {
+      margin: 0;
+      font-size: .72rem;
+      color: var(--muted);
+      line-height: 1.3;
+    }
+
+    /* Upgraded Dual Peak/RMS Meter + Latched Clip Badge */
+    .meter-wrap {
+      gap: 8px;
+    }
+    .meter {
+      position: relative;
+      height: 12px;
+    }
+    .meter > i.meter-rms {
+      position: absolute;
+      left: 0; top: 0; bottom: 0;
+      width: 0%;
+      background: linear-gradient(90deg, #0ea5e9, #34d399 65%, #fbbf24 88%, #f43f5e);
+      opacity: .92;
+      will-change: width;
+    }
+    .meter > i.meter-peak {
+      position: absolute;
+      left: 0; top: 0; bottom: 0;
+      width: 0%;
+      background: linear-gradient(90deg, rgba(56, 189, 248, .32), rgba(52, 211, 153, .38) 65%, rgba(251, 191, 36, .48) 86%, rgba(244, 63, 94, .65));
+      border-right: 2px solid #e2e8f0;
+      will-change: width;
+    }
+    .meter-db {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      font-size: .74rem;
+      color: var(--muted);
+      min-width: 5.1rem;
+      text-align: right;
+    }
+    .clip-badge {
+      min-height: 26px;
+      min-width: 44px;
+      padding: 0 7px;
+      border-radius: 6px;
+      font-family: var(--font-mono);
+      font-size: .68rem;
+      font-weight: 800;
+      letter-spacing: .06em;
+      background: rgba(15, 23, 32, 0.7);
+      border: 1px solid var(--border);
+      color: #64748b;
+    }
+    .clip-badge.clipped {
+      background: rgba(244, 63, 94, 0.24);
+      border-color: var(--danger);
+      color: #ffe4e6;
+      box-shadow: 0 0 10px rgba(244, 63, 94, 0.38);
+    }
+
+    /* Voice Gender & Speaker Calibration Strip */
+    .gender-readout {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      font-size: .74rem;
+      color: var(--muted);
+      padding: 4px 0 2px;
+      line-height: 1.4;
+    }
+    .gender-readout strong {
+      color: var(--accent2);
+      font-weight: 700;
+    }
+    .source-meta-line {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      font-size: .74rem;
+      color: var(--muted);
+      text-align: left;
+      margin: 10px 0 0;
+      line-height: 1.45;
+    }
+    .btn-install-pwa {
+      min-height: 36px;
+      padding: 0.35rem 0.75rem;
+      font-size: .78rem;
+      font-weight: 600;
+      border-color: rgba(56, 189, 248, 0.45);
+      background: rgba(56, 189, 248, 0.12);
+      color: #bae6fd;
+    }
+    .btn-install-pwa:hover:not(:disabled) {
+      border-color: var(--accent);
+      background: rgba(56, 189, 248, 0.22);
+      color: #ffffff;
+    }
   </style>
 </head>
 <body>
@@ -1856,6 +2003,7 @@
           <span class="dot eco-dot" aria-hidden="true"></span>
           <span id="ecoPillText">Eco: Auto</span>
         </button>
+        <button type="button" id="btnInstallPwa" class="btn-install-pwa" hidden aria-label="Install VoxClip Studio app">Install App</button>
         <button type="button" id="btnProject" class="btn-ghost" aria-label="Projects" title="Projects (Save &amp; Restore) · Ctrl+S / Ctrl+O">📁 Project</button>
         <button type="button" id="btnSettings" class="btn-ghost" aria-label="Settings">⚙</button>
       </div>
@@ -1910,6 +2058,19 @@
             <button type="button" id="btnDeleteRecord" class="btn-rec-history btn-rec-delete" disabled aria-label="Delete recording take forever" title="Delete recording take forever">🗑 Delete Rec</button>
             <input type="file" id="fileInput" class="sr-only" accept="audio/*,video/*,.mp3,.wav,.m4a,.aac,.flac,.ogg,.oga,.webm,.caf,.aiff,.aif,.mp4,.m4v,.mov,.3gp,.3g2,.voxproject,.json,audio/mpeg,audio/mp3,audio/wav,audio/x-wav,audio/wave,audio/aac,audio/m4a,audio/x-m4a,audio/mp4,audio/flac,audio/ogg,audio/webm,audio/caf,audio/aiff,video/mp4,video/webm,video/quicktime,video/x-m4v,application/json" />
           </div>
+          <div class="capture-strip" aria-label="Microphone device and capture quality">
+            <div class="capture-strip-row">
+              <select id="micDeviceSelect" class="capture-mic-select" aria-label="Select microphone input device">
+                <option value="default">System Default Microphone</option>
+              </select>
+              <button type="button" id="btnRefreshMics" class="btn-xs" aria-label="Refresh microphone list" title="Refresh available microphones">↻</button>
+              <div class="capture-mode-seg" role="group" aria-label="Microphone capture mode">
+                <button type="button" id="btnCaptureStudio" class="active" aria-pressed="true" title="Unprocessed 32-bit float PCM capture (no browser AGC or noise suppression)">Studio Raw</button>
+                <button type="button" id="btnCaptureClean" aria-pressed="false" title="Browser echo cancellation &amp; noise suppression for noisy rooms (AGC off)">Clean Voice</button>
+              </div>
+            </div>
+            <p id="captureModeHint" class="capture-hint">Studio Raw: lossless 32-bit float PCM with browser AGC &amp; noise suppression off.</p>
+          </div>
           <div class="rec-mode-row" role="radiogroup" aria-label="Recording mode">
             <span class="rec-mode-title">Mode:</span>
             <label class="rec-mode-opt" title="New recording creates a separate take">
@@ -1941,7 +2102,12 @@
             <small>WAV · MP3 · AAC · M4A · MP4 · MOV · WebM · .voxproject</small>
           </div>
           <div id="meterWrap" class="meter-wrap" aria-hidden="true">
-            <div class="meter" aria-hidden="true"><i id="meterBar"></i></div>
+            <div class="meter" aria-hidden="true">
+              <i id="meterRmsBar" class="meter-rms"></i>
+              <i id="meterBar" class="meter-peak"></i>
+            </div>
+            <span id="meterDbReadout" class="meter-db">-∞ dBFS</span>
+            <button type="button" id="meterClipBadge" class="clip-badge" aria-label="Clip indicator — click to clear" title="Peak exceeded -0.5 dBFS — click to reset">CLIP</button>
             <span id="recTimer" class="rec-timer">0:00</span>
           </div>
           <div class="gain-panel" aria-label="Recording and input levels">
@@ -1965,7 +2131,7 @@
               <button type="button" id="btnMatchLoudness" disabled aria-label="Match clip loudness">Match loudness</button>
             </div>
           </div>
-          <p id="sourceMeta" class="footer-note" style="text-align:left;margin-top:10px;margin-bottom:0"></p>
+          <p id="sourceMeta" class="source-meta-line"></p>
         </section>
 
         <!-- WAVE / TRANSPORT / VISUALIZER -->
@@ -2090,7 +2256,8 @@
             <input type="search" id="presetSearch" placeholder="Search presets…" autocomplete="off" aria-label="Search built-in presets" />
           </div>
           <div class="cat-filter-bar" id="catFilterBar" role="tablist" aria-label="Preset category filter">
-            <button type="button" class="cat-filter-btn active" data-cat="all">All (64)</button>
+            <button type="button" class="cat-filter-btn active" data-cat="all">All (84)</button>
+            <button type="button" class="cat-filter-btn" data-cat="Podcast & Natural Voice">Podcast &amp; Natural</button>
             <button type="button" class="cat-filter-btn" data-cat="Ages">Ages</button>
             <button type="button" class="cat-filter-btn" data-cat="Characters">Characters</button>
             <button type="button" class="cat-filter-btn" data-cat="Creatures">Creatures</button>
@@ -2116,6 +2283,7 @@
             <h2 id="xyPadTitle" style="margin:0;">Macro XY Morph Pad</h2>
             <select id="xyAxisMode" aria-label="XY Pad Axis Preset" style="min-height:34px;border-radius:8px;background:var(--bg);border:1px solid var(--border);padding:0 8px;font-size:.82rem;">
               <option value="pitch-formant" selected>Pitch (X) × Formant (Y)</option>
+              <option value="gender-clarity">Gender (X) × Clarity (Y)</option>
               <option value="space-grit">Space Reverb (X) × Drive Grit (Y)</option>
               <option value="robot-mod">Robot RingMod (X) × Chorus Mod (Y)</option>
               <option value="vocal-polish">Noise Gate (X) × Input Gain (Y)</option>
@@ -2129,12 +2297,75 @@
             </div>
           </div>
 
-          <!-- VOCAL CLEANUP STRIP (NOISE GATE, DE-ESSER, HUM FILTER) -->
+          <!-- VOICE GENDER & SPEAKER CALIBRATION -->
           <div style="margin-top:14px;">
-            <details id="cleanupDetails" class="cleanup-details" open>
-              <summary>Pre-FX Vocal Cleanup (Noise Gate, De-Esser, Hum Filter)</summary>
+            <details id="genderDetails" class="cleanup-details" open>
+              <summary>Voice Gender &amp; Speaker Calibration</summary>
               <div class="cleanup-grid">
                 <div class="cleanup-col">
+                  <div class="gain-row">
+                    <header>
+                      <strong>Gender Morph</strong>
+                      <span id="genderShiftVal" class="val">Natural (0%)</span>
+                    </header>
+                    <input type="range" id="genderShiftSlider" min="-1" max="1" step="0.02" value="0" aria-label="Voice gender morph from masculine to feminine" />
+                  </div>
+                  <div class="gain-row">
+                    <header>
+                      <strong>Target Register</strong>
+                    </header>
+                    <select id="genderTargetSelect" aria-label="Target vocal gender register" style="min-height:34px;border-radius:8px;background:var(--bg);border:1px solid var(--border);padding:0 8px;font-size:.82rem;">
+                      <option value="none" selected>Manual / Off (Use Slider)</option>
+                      <option value="masculine">Masculine (~108 Hz)</option>
+                      <option value="neutral">Gender Neutral (~162 Hz)</option>
+                      <option value="feminine">Feminine (~212 Hz)</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="cleanup-col">
+                  <div class="gain-row">
+                    <header>
+                      <strong>Your Voice Baseline</strong>
+                    </header>
+                    <select id="speakerProfileSelect" aria-label="Speaker vocal pitch baseline" style="min-height:34px;border-radius:8px;background:var(--bg);border:1px solid var(--border);padding:0 8px;font-size:.82rem;">
+                      <option value="auto" selected>Auto-Detect Speaker F0</option>
+                      <option value="male">Male (~115 Hz)</option>
+                      <option value="neutral">Neutral / Mid (~165 Hz)</option>
+                      <option value="female">Female (~215 Hz)</option>
+                    </select>
+                  </div>
+                  <div class="gain-row">
+                    <header>
+                      <strong>Breathiness &amp; Air</strong>
+                      <span id="breathinessVal" class="val">0%</span>
+                    </header>
+                    <input type="range" id="breathinessSlider" min="0" max="1" step="0.01" value="0" aria-label="Aspirated vocal breathiness and air" />
+                  </div>
+                </div>
+              </div>
+              <div class="row spread" style="margin-top:8px;align-items:center;">
+                <div id="genderCalibrationMeta" class="gender-readout">Baseline: Auto · F0 +0.0 st · VTL +0.0 st</div>
+                <button type="button" id="btnResetGender" class="btn-xs" aria-label="Reset voice gender transform">Reset Gender</button>
+              </div>
+            </details>
+          </div>
+
+          <!-- VOCAL CLEANUP STRIP (DENOISER, CLARITY, NOISE GATE, DE-ESSER, HUM FILTER) -->
+          <div style="margin-top:14px;">
+            <details id="cleanupDetails" class="cleanup-details" open>
+              <summary>Pre-FX Vocal Cleanup &amp; Speech Clarity</summary>
+              <div class="cleanup-grid">
+                <div class="cleanup-col">
+                  <div class="gain-row">
+                    <header>
+                      <strong>Spectral Denoiser</strong>
+                      <span id="denoiseAmountVal" class="val">0%</span>
+                    </header>
+                    <input type="range" id="denoiseAmount" min="0" max="1" step="0.01" value="0" aria-label="Spectral noise reduction strength" />
+                  </div>
+                  <div class="row">
+                    <button type="button" id="btnAutoLearnNoise" class="btn-xs" aria-label="Auto-learn room noise floor">Auto-Learn Noise Floor</button>
+                  </div>
                   <div class="gain-row">
                     <header>
                       <strong>Noise Gate</strong>
@@ -2147,6 +2378,13 @@
                   </div>
                 </div>
                 <div class="cleanup-col">
+                  <div class="gain-row">
+                    <header>
+                      <strong>Speech Clarity &amp; Leveler</strong>
+                      <span id="vocalClarityVal" class="val">0%</span>
+                    </header>
+                    <input type="range" id="vocalClarity" min="0" max="1" step="0.01" value="0" aria-label="Speech clarity and gentle vocal leveler" />
+                  </div>
                   <div class="gain-row">
                     <header>
                       <strong>De-Esser (Sibilance)</strong>
@@ -2235,7 +2473,7 @@
         <section class="card workspace-panel" id="panelLab" aria-labelledby="labTitle">
           <h2 id="labTitle">Advanced Lab</h2>
           <details id="labDetails" class="lab" open>
-            <summary>Show FX parameters (38 Pro Faders)</summary>
+            <summary>Show FX parameters (Pro Faders)</summary>
             <div id="fxPanel"></div>
           </details>
         </section>
@@ -2247,8 +2485,8 @@
             <label for="lufsTargetSelect">Mastering Target</label>
             <select id="lufsTargetSelect" aria-label="LUFS Loudness Target">
               <option value="off">Off (Standard Limiter 0.89)</option>
-              <option value="-14" selected>-14 LUFS (Streaming · YouTube / Spotify / Reels)</option>
-              <option value="-16">-16 LUFS (Podcasts · Apple Podcasts / AES TD1004)</option>
+              <option value="-16" selected>-16 LUFS (Podcasts · Apple Podcasts / AES TD1004)</option>
+              <option value="-14">-14 LUFS (Streaming · YouTube / Spotify / Reels)</option>
               <option value="-23">-23 LUFS (Broadcast · EBU R128)</option>
             </select>
             <span id="lufsMeterReadout" class="lufs-readout" title="Integrated Loudness (ITU-R BS.1770)">--.- LUFS</span>
@@ -2525,6 +2763,22 @@
       <div class="modal-actions">
         <button type="button" id="dialogCancel">Cancel</button>
         <button type="button" id="dialogConfirm" class="btn-primary">OK</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- iOS Install PWA Guide Modal -->
+  <div id="iosInstallModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="iosInstallTitle" hidden>
+    <div class="modal">
+      <h3 id="iosInstallTitle">Install VoxClip Studio</h3>
+      <p>Install VoxClip Studio to your Home Screen for full-screen offline voice recording and instant startup:</p>
+      <p style="color:var(--text);font-size:.86rem;line-height:1.55;">
+        1. Tap the <strong>Share</strong> button in Safari's toolbar.<br />
+        2. Scroll down and tap <strong>Add to Home Screen</strong>.<br />
+        3. Tap <strong>Add</strong> to launch VoxClip Studio as an offline app.
+      </p>
+      <div class="modal-actions">
+        <button type="button" id="iosInstallClose" class="btn-primary">Got it</button>
       </div>
     </div>
   </div>

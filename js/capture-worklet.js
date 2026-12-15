@@ -1,12 +1,21 @@
-/* VoxClip Studio — Lossless 32-bit Float PCM Microphone Capture AudioWorklet */
+/* VoxClip Studio — Lossless 32-bit Float PCM Microphone Capture AudioWorklet
+   Captures uncompressed mono Float32 PCM chunks with real-time Peak/RMS/Clip telemetry */
 'use strict';
 
 class VoxClipPcmCaptureProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
     this._chunkSize = 2048;
+    this._meterInterval = 512;
     this._buf = new Float32Array(this._chunkSize);
     this._offset = 0;
+    this._meterSamples = 0;
+    this._meterPeak = 0;
+    this._meterSumSq = 0;
+    this._meterClipped = 0;
+    this._chunkPeak = 0;
+    this._chunkSumSq = 0;
+    this._chunkClipped = 0;
     this._active = true;
 
     this.port.onmessage = (e) => {
@@ -20,13 +29,21 @@ class VoxClipPcmCaptureProcessor extends AudioWorkletProcessor {
   _flush() {
     if (this._offset <= 0) return;
     const out = this._buf.slice(0, this._offset);
-    let peak = 0;
-    for (let i = 0; i < out.length; i++) {
-      const a = Math.abs(out[i]);
-      if (a > peak) peak = a;
-    }
-    this.port.postMessage({ type: 'pcm', samples: out, peak }, [out.buffer]);
+    const rms = Math.sqrt(this._chunkSumSq / Math.max(1, out.length));
+    this.port.postMessage(
+      {
+        type: 'pcm',
+        samples: out,
+        peak: this._chunkPeak,
+        rms,
+        clipped: this._chunkClipped
+      },
+      [out.buffer]
+    );
     this._offset = 0;
+    this._chunkPeak = 0;
+    this._chunkSumSq = 0;
+    this._chunkClipped = 0;
   }
 
   process(inputs) {
@@ -34,13 +51,12 @@ class VoxClipPcmCaptureProcessor extends AudioWorkletProcessor {
     const input = inputs[0];
     if (!input || !input.length) return true;
 
-    // Downmix multi-channel mic input cleanly to mono Float32 PCM
     const chCount = input.length;
     const ch0 = input[0];
     if (!ch0 || !ch0.length) return true;
     const frames = ch0.length;
+    const clipThresh = 0.944; // -0.5 dBFS studio clip warning threshold
 
-    let framePeak = 0;
     for (let i = 0; i < frames; i++) {
       let s = ch0[i];
       if (chCount > 1) {
@@ -48,14 +64,51 @@ class VoxClipPcmCaptureProcessor extends AudioWorkletProcessor {
         s /= chCount;
       }
       const a = Math.abs(s);
-      if (a > framePeak) framePeak = a;
+      if (a > this._chunkPeak) this._chunkPeak = a;
+      if (a > this._meterPeak) this._meterPeak = a;
+      const s2 = s * s;
+      this._chunkSumSq += s2;
+      this._meterSumSq += s2;
+      if (a >= clipThresh) {
+        this._chunkClipped++;
+        this._meterClipped++;
+      }
+
       this._buf[this._offset++] = s;
+      this._meterSamples++;
+
+      if (this._meterSamples >= this._meterInterval) {
+        const mRms = Math.sqrt(this._meterSumSq / this._meterSamples);
+        this.port.postMessage({
+          type: 'meter',
+          peak: this._meterPeak,
+          rms: mRms,
+          clipped: this._meterClipped
+        });
+        this._meterSamples = 0;
+        this._meterPeak = 0;
+        this._meterSumSq = 0;
+        this._meterClipped = 0;
+      }
+
       if (this._offset >= this._chunkSize) {
         const out = this._buf;
+        const rms = Math.sqrt(this._chunkSumSq / this._chunkSize);
         this._buf = new Float32Array(this._chunkSize);
         this._offset = 0;
-        this.port.postMessage({ type: 'pcm', samples: out, peak: framePeak }, [out.buffer]);
-        framePeak = 0;
+        this.port.postMessage(
+          {
+            type: 'pcm',
+            samples: out,
+            peak: this._chunkPeak,
+            rms,
+            clipped: this._chunkClipped
+          },
+          [out.buffer]
+        );
+        this._chunkPeak = 0;
+        this._chunkSumSq = 0;
+        this._chunkClipped = 0;
       }
     }
     return true;
