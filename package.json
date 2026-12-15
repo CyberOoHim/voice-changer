@@ -6,7 +6,7 @@
     "dev": "node server.js",
     "start": "node server.js",
     "build": "node -e \"console.log('Build successful')\"",
-    "lint": "node --check js/app.js && node --check js/fx-engine.js && node --check server.js",
+    "lint": "node --check js/app.js && node --check js/fx-engine.js && node --check js/dsp-worker.js && node --check js/capture-worklet.js && node --check server.js",
     "test": "node --test js/*.test.js"
   },
   "keywords": [
