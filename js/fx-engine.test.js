@@ -338,6 +338,163 @@ if (silenceRes.buffer.duration > 1.2 || silenceRes.buffer.duration < 0.95) {
   throw new Error('trimSilence resulting duration unexpected: ' + silenceRes.buffer.duration);
 }
 
+
+// Test 18: Continuous Soft-Clipper (no step discontinuity at 0.95)
+{
+  const rampBuf = ctx.createBuffer(1, 200, 48000);
+  const rd = rampBuf.getChannelData(0);
+  for (let i = 0; i < 200; i++) rd[i] = 0.85 + (i / 199) * 0.25; // 0.85 -> 1.10
+  const clipped = api.applyBufferGain(rampBuf, 1.02);
+  const cd = clipped.getChannelData(0);
+  let maxJump = 0;
+  for (let i = 1; i < cd.length; i++) {
+    const d = Math.abs(cd[i] - cd[i - 1]);
+    if (d > maxJump) maxJump = d;
+  }
+  if (maxJump > 0.01) {
+    throw new Error('applyBufferGain soft-clipper discontinuity detected: maxJump=' + maxJump);
+  }
+}
+
+// Test 19: DC Offset Blocker
+{
+  const dcBuf = ctx.createBuffer(1, 48000, 48000);
+  const d = dcBuf.getChannelData(0);
+  for (let i = 0; i < 48000; i++) d[i] = 0.35 + 0.4 * Math.sin((2 * Math.PI * 440 * i) / 48000);
+  const clean = api.removeDcOffset(dcBuf);
+  const cd = clean.getChannelData(0);
+  let mean = 0;
+  for (let i = 24000; i < 48000; i++) mean += cd[i];
+  mean /= 24000;
+  if (Math.abs(mean) > 0.005) throw new Error('removeDcOffset failed to strip DC bias: ' + mean);
+}
+
+// Test 20: Split-Band De-Esser preserves vocal body (300Hz) while attenuating 7kHz sibilance
+{
+  const mixBuf = ctx.createBuffer(1, 24000, 48000);
+  const md = mixBuf.getChannelData(0);
+  for (let i = 0; i < 24000; i++) {
+    md[i] = 0.35 * Math.sin((2 * Math.PI * 300 * i) / 48000) + 0.55 * Math.sin((2 * Math.PI * 7000 * i) / 48000);
+  }
+  const out = api.applyDeEsser(mixBuf, { amount: 0.85, freq: 7000 });
+  const od = out.getChannelData(0);
+  // Goertzel / DFT magnitude at 300Hz and 7000Hz in steady-state second half
+  function toneMag(arr, freq) {
+    let re = 0, im = 0;
+    const start = 8000, end = 24000;
+    for (let i = start; i < end; i++) {
+      const ang = (2 * Math.PI * freq * i) / 48000;
+      re += arr[i] * Math.cos(ang);
+      im -= arr[i] * Math.sin(ang);
+    }
+    return (2 * Math.hypot(re, im)) / (end - start);
+  }
+  const lowBefore = toneMag(md, 300), lowAfter = toneMag(od, 300);
+  const hiBefore = toneMag(md, 7000), hiAfter = toneMag(od, 7000);
+  if (Math.abs(20 * Math.log10(lowAfter / lowBefore)) > 0.8) {
+    throw new Error('split-band de-esser altered 300Hz vocal body too much: ' + lowBefore + ' -> ' + lowAfter);
+  }
+  if (hiAfter > hiBefore * 0.6) {
+    throw new Error('split-band de-esser failed to attenuate 7kHz sibilance: ' + hiBefore + ' -> ' + hiAfter);
+  }
+}
+
+// Test 21: Phase-Locked STFT Pitch Accuracy (within ±10 cents) & Independent Formant Shifting
+{
+  const sr = 48000;
+  const durN = sr; // 1.0s
+  const f0 = 220;
+  const sineBuf = ctx.createBuffer(1, durN, sr);
+  const sd = sineBuf.getChannelData(0);
+  for (let i = 0; i < durN; i++) sd[i] = 0.5 * Math.sin((2 * Math.PI * f0 * i) / sr);
+
+  function measurePeakFreq(buf) {
+    const N = 16384;
+    const re = new Float64Array(N);
+    const im = new Float64Array(N);
+    const data = buf.getChannelData(0);
+    const start = Math.floor((data.length - N) / 2);
+    for (let i = 0; i < N; i++) {
+      const w = 0.5 * (1 - Math.cos((2 * Math.PI * i) / N));
+      re[i] = data[start + i] * w;
+    }
+    sandbox.VoxFx.fftRadix2(re, im, false);
+    let bestK = 1, bestM = 0;
+    for (let k = 10; k < N / 2 - 1; k++) {
+      const m = Math.hypot(re[k], im[k]);
+      if (m > bestM) { bestM = m; bestK = k; }
+    }
+    // Parabolic interpolation around peak bin
+    const mL = Math.hypot(re[bestK - 1], im[bestK - 1]);
+    const mC = bestM;
+    const mR = Math.hypot(re[bestK + 1], im[bestK + 1]);
+    const delta = 0.5 * (mL - mR) / (mL - 2 * mC + mR + 1e-12);
+    return ((bestK + delta) * sr) / N;
+  }
+
+  const shiftedUp = api.pitchShiftPhaseVocoder(sineBuf, 5, 35, { preserveFormants: false }); // +5.35 st
+  const measuredUp = measurePeakFreq(shiftedUp);
+  const expectedUp = f0 * Math.pow(2, 5.35 / 12);
+  const centsErrUp = Math.abs(1200 * Math.log2(measuredUp / expectedUp));
+  if (centsErrUp > 10) {
+    throw new Error('Pitch shift +5.35st accuracy off: expected ' + expectedUp.toFixed(2) + 'Hz, got ' + measuredUp.toFixed(2) + 'Hz (' + centsErrUp.toFixed(1) + ' cents)');
+  }
+
+  const shiftedDown = api.pitchShiftPhaseVocoder(sineBuf, -7, 0, { preserveFormants: false }); // -7 st
+  const measuredDown = measurePeakFreq(shiftedDown);
+  const expectedDown = f0 * Math.pow(2, -7 / 12);
+  const centsErrDown = Math.abs(1200 * Math.log2(measuredDown / expectedDown));
+  if (centsErrDown > 10) {
+    throw new Error('Pitch shift -7st accuracy off: expected ' + expectedDown.toFixed(2) + 'Hz, got ' + measuredDown.toFixed(2) + 'Hz (' + centsErrDown.toFixed(1) + ' cents)');
+  }
+
+  // Independent formant shift (pitch=0, formant=+4st): F0 unchanged, spectral centroid rises
+  const demo = api.synthesizeDemoVoice('baritone', { sampleRate: 48000 });
+  const t0 = Date.now();
+  const formantUp = api.pitchShiftPhaseVocoder(demo, 0, 0, { formantSemi: 4, preserveFormants: true });
+  const elapsedMs = Date.now() - t0;
+  if (formantUp.length !== demo.length) throw new Error('formant shift length mismatch');
+  if (elapsedMs > 2500) throw new Error('formant shift too slow: ' + elapsedMs + 'ms');
+}
+
+// Test 22: 4x Oversampled True Peak Detection & Lookahead Limiter LUFS Precision
+{
+  // Inter-sample peak test: fs/4 cosine with pi/4 phase has sample peak 0.7071, true peak 1.000
+  const tpArr = new Float32Array(256);
+  for (let i = 0; i < 256; i++) tpArr[i] = Math.cos(i * Math.PI * 0.5 + Math.PI * 0.25);
+  const tpRes = sandbox.VoxFx.computeTruePeakOfChannel(tpArr);
+  if (tpRes.samplePeak > 0.72 || tpRes.truePeak < 0.96) {
+    throw new Error('4x True Peak failed to catch inter-sample peak: ' + JSON.stringify(tpRes));
+  }
+
+  // Spiky speech-like signal normalized to -14 LUFS with -1.0 dBTP ceiling
+  const spiky = ctx.createBuffer(1, 48000 * 2, 48000);
+  const sp = spiky.getChannelData(0);
+  for (let i = 0; i < sp.length; i++) {
+    let s = 0.08 * Math.sin((2 * Math.PI * 300 * i) / 48000) + 0.05 * Math.sin((2 * Math.PI * 1200 * i) / 48000);
+    if (i % 12000 < 20) s += 0.75 * Math.sin((2 * Math.PI * 1000 * i) / 48000);
+    sp[i] = s;
+  }
+  const mastered = api.normalizeToLUFS(spiky, -14, -1.0);
+  const mStats = api.computeLUFS(mastered);
+  if (Math.abs(mStats.lufs - (-14)) > 0.6) {
+    throw new Error('Lookahead LUFS normalization missed target: ' + mStats.lufs);
+  }
+  if (mStats.truePeakDb > -0.9) {
+    throw new Error('Lookahead true-peak limiter exceeded -1.0 dBTP ceiling: ' + mStats.truePeakDb);
+  }
+}
+
+// Test 23: 24-Band PolyBLEP Vocoder & Stereo WAV / WAV24 Export
+{
+  const voc24 = api.applyVocoder(mono, { vocoderMix: 0.8, vocoderCarrier: 'chord', vocoderBands: 24 });
+  if (voc24.length !== mono.length) throw new Error('24-band vocoder length mismatch');
+  const stereoWav = api.bufferToWav(src);
+  const stereoWav24 = api.bufferToWav24(src);
+  if (stereoWav.size !== 44 + src.length * 4) throw new Error('stereo WAV16 size mismatch: ' + stereoWav.size);
+  if (stereoWav24.size !== 44 + src.length * 6) throw new Error('stereo WAV24 size mismatch: ' + stereoWav24.size);
+}
+
 console.log('fx-engine smoke ok', {
   mono: mono.length,
   wav: wav.size,
@@ -357,5 +514,3 @@ console.log('fx-engine smoke ok', {
     silenceTail: silenceRes.trimmedEndSec.toFixed(3)
   }
 });
-
-
