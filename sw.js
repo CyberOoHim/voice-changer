@@ -1,5 +1,5 @@
 /* VoxClip Studio service worker — GitHub Pages friendly (relative scope) */
-const CACHE = 'voxclip-studio-v3-3';
+const CACHE = 'voxclip-studio-v3-4';
 const PRECACHE = [
   './',
   './index.html',
@@ -7,6 +7,8 @@ const PRECACHE = [
   './manifest.webmanifest',
   './vendor/lame.min.js',
   './js/fx-engine.js',
+  './js/dsp-worker.js',
+  './js/capture-worklet.js',
   './js/app.js',
   './icons/icon-192.png',
   './icons/icon-512.png',
